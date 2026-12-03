@@ -6,7 +6,7 @@
  */
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import * as ed from '@noble/ed25519';
-import { keccak_256 } from '@noble/hashes/sha3';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 import { WalletSigner, buildDeviceClaim, buildDmSyncAuthClaim, buildPrivateChannelSyncAuthClaim } from './auth';
 import { OgmaraClient } from './client';
 import { WsSubscription } from './ws';

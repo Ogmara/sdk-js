@@ -10,7 +10,7 @@
  * and future messages are accepted without PoW.
  */
 
-import { sha256 } from '@noble/hashes/sha256';
+import { sha256 } from '@noble/hashes/sha2.js';
 
 /** A PoW challenge issued by the node. */
 export interface PowChallenge {

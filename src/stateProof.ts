@@ -26,7 +26,7 @@
  * `l2-node/src/storage/anchored_state.rs`.
  */
 
-import { sha256 } from '@noble/hashes/sha2';
+import { sha256 } from '@noble/hashes/sha2.js';
 import { getFinalCanonicalAnchor, type ScQueryOptions } from './sc_queries';
 import type { ScNetwork } from './sc_discovery';
 

@@ -42,7 +42,7 @@
 
 import { decode } from '@msgpack/msgpack';
 import * as ed from '@noble/ed25519';
-import { keccak_256 } from '@noble/hashes/sha3';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 import { addressToPubkey, encBindClaim } from './encryption';
 import { base64ToBytes } from './invite';
 import { MessageType, PROTOCOL_VERSION } from './types';

@@ -1,4 +1,4 @@
-import { keccak_256 } from '@noble/hashes/sha3';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 
 /**
  * `channel_id` derivation for PRIVATE channels (protocol spec 01 §channels,

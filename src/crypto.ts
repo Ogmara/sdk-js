@@ -20,8 +20,8 @@
  * the cross-impl vectors reproduce exactly.
  */
 import { xchacha20poly1305 } from '@noble/ciphers/chacha.js';
-import { hkdf } from '@noble/hashes/hkdf';
-import { sha256 } from '@noble/hashes/sha2';
+import { hkdf } from '@noble/hashes/hkdf.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 import {
   getPublicKey as x25519GetPublicKey,
   getSharedSecret as x25519GetShared,

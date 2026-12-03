@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import * as ed from '@noble/ed25519';
-import { keccak_256 } from '@noble/hashes/sha3';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 import { WalletSigner, buildDmSyncAuthClaim } from './auth';
 
 const KLEVER_PREFIX = new TextEncoder().encode('\x17Klever Signed Message:\n');

@@ -300,9 +300,11 @@ bytes, and repair a vault sealed earlier with such a name.
 ## Crypto Dependencies
 
 - `@noble/ed25519` -- Ed25519 signing (same algorithm as Klever)
-- `@noble/hashes` -- Keccak-256 hashing (Klever ecosystem)
+- `@noble/hashes` 2.4.0 -- Keccak-256, SHA-2, HKDF
+- `@noble/ciphers` 2.4.0 -- XChaCha20-Poly1305
 
-No native dependencies. Works in browsers and Node.js.
+No native dependencies. Works in browsers and in Node.js ^20.19.0 or >=22.12.0
+(the CommonJS build `require()`s the ESM-only noble packages).
 
 ## License
 

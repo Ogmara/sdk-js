@@ -83,7 +83,7 @@
  */
 import { computeKeyCommitment, keyCommitmentsEqual } from './channelKeyCommit';
 import { renameProtoKey } from './keyVault';
-import { keccak_256 } from '@noble/hashes/sha3';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 
 /** Where a key came from. */
 export type ChannelKeySource =

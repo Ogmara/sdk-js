@@ -13,7 +13,7 @@
  */
 
 import { encode } from '@msgpack/msgpack';
-import { keccak_256 } from '@noble/hashes/sha3';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 import type { WalletSigner } from './auth';
 import {
   PROTOCOL_VERSION,
@@ -834,9 +834,12 @@ function chatReactionPayload(data: ChatReactionData): Record<string, unknown> {
 function dmEditPayload(data: DirectMessageEditData, signer: WalletSigner): Record<string, unknown> {
   const senderAddress = signer.walletAddress ?? signer.address;
   const conversationId = computeConversationId(senderAddress, data.recipient);
-  const nonce = typeof crypto !== 'undefined' && crypto.getRandomValues
-    ? crypto.getRandomValues(new Uint8Array(12))
-    : new Uint8Array(12);
+  // Fail closed like every other nonce in the SDK: never fall back to a
+  // fixed all-zero nonce when no CSPRNG is available.
+  if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
+    throw new Error('no CSPRNG available');
+  }
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
   return {
     target_id: hexToBytes(data.msgId),
     recipient: data.recipient,

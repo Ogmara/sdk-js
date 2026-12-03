@@ -8,7 +8,7 @@
  */
 
 import * as ed from '@noble/ed25519';
-import { keccak_256 } from '@noble/hashes/sha3';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 
 /** Klever message signing prefix (from kos-rs). */
 const KLEVER_MSG_PREFIX = new Uint8Array([

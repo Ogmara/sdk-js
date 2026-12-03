@@ -11,7 +11,7 @@ import {
 } from './dm';
 import { x25519Public } from './crypto';
 import { computeConversationId, computeChannelScope } from './envelope';
-import { keccak_256 } from '@noble/hashes/sha3';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 import { buildEncryptedChannelMessage, buildEncryptedChannelEdit } from './dm';
 import { WalletSigner } from './auth';
 import { buildDeletionRequest } from './envelope';

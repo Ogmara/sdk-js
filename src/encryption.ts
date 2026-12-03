@@ -10,7 +10,7 @@
  * `DeviceEncBinding` / `DeviceEncRevoke` envelopes the L2 node verifies.
  */
 import { getPublicKey as x25519GetPublicKey, randomPrivateKey as x25519Random } from './x25519';
-import { keccak_256 } from '@noble/hashes/sha3';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 import { encode } from '@msgpack/msgpack';
 import { MessageType, MSG_TYPE_NAME, PROTOCOL_VERSION } from './types';
 

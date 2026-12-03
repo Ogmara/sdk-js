@@ -5,6 +5,27 @@ All notable changes to the Ogmara JS/TS SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.73.0] - 2026-12-03
+
+### Changed
+
+- **`@noble/hashes` 1.8.0 → 2.4.0 and `@noble/ciphers` → 2.4.0**, pinned exactly
+  (runtime crypto dependencies; no advisory — alignment with `@noble/post-quantum`
+  for the planned hybrid key wrapping). Published tarballs verified: SLSA
+  provenance, no install scripts, lockfile integrity matches the registry.
+  Known-answer checks show PBKDF2, HKDF, AES-GCM, SHA-512 and Keccak-256 outputs
+  byte-identical to 1.8.0; 2.x throws on string input instead of hashing it.
+  Imports use the `.js` subpaths (`sha256` → `sha2.js`). The exact pins are
+  deliberate: a consumer that pins a different 2.x patch gets a second copy.
+- `engines.node` is now `^20.19.0 || >=22.12.0`: the CJS build `require()`s the
+  ESM-only noble packages, which Node allows without a flag only from those
+  versions (Node 21.x and 22.0–22.11 fail with `ERR_REQUIRE_ESM`).
+
+### Fixed
+
+- The DM edit payload nonce no longer falls back to an all-zero value when no
+  CSPRNG is available; it throws like every other nonce in the SDK.
+
 ## [0.72.0] - 2026-11-22
 
 Anchor-verification rules for smart-contract 0.12.0 / l2-node 0.154.0

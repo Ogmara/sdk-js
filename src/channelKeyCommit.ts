@@ -17,7 +17,7 @@
  * recipient re-derives it after unwrapping (`verifyChannelKeyWrap`) so a wrap
  * whose key does not match the arbitrated commitment is refused.
  */
-import { keccak_256 } from '@noble/hashes/sha3';
+import { keccak_256 } from '@noble/hashes/sha3.js';
 import type { KeyCommitmentInfo, KeyCommitmentState, KeyCommitmentWinner } from './types';
 
 /** Domain-separation tag of the key commitment hash. */

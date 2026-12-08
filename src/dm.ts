@@ -7,7 +7,20 @@
  * The node relays/stores opaque ciphertext + wrapped keys it cannot decrypt.
  */
 import { encode, decode } from '@msgpack/msgpack';
-import { aeadEncrypt, aeadDecrypt, wrapKey, unwrapKey, KEY_LEN, type WrappedKey } from './crypto';
+import {
+  aeadEncrypt,
+  aeadDecrypt,
+  wrapKey,
+  unwrapKey,
+  wrapKeyV2,
+  unwrapKeyV2,
+  KEY_LEN,
+  WRAP_ALG_XWING,
+  type WrappedKey,
+  type WrappedKeyV2,
+} from './crypto';
+import { isValidXwingPublicKey } from './xwing';
+import { pqRequiredAt } from './pqActivation';
 import { buildEnvelope, computeConversationId, computeChannelScope, validateButtons } from './envelope';
 import { computeKeyCommitment, isValidKeyCommitment } from './channelKeyCommit';
 import { MessageType, type ButtonRow } from './types';
@@ -122,6 +135,131 @@ export function unwrapConvKey(
   return unwrapKey(wrapped, deviceEncPriv, conversationId);
 }
 
+/** A recipient device for {@link wrapKeyForDevice}. */
+export interface WrapRecipient {
+  /** The device's X25519 `enc_pub` (32 bytes): the classic (v1) wrap target. */
+  encPub: Uint8Array;
+  /**
+   * The device's X-Wing `kem_pub` (1216 bytes) — ONLY one verified with
+   * `verifyEncKeyKem` (status `bound`). When present the wrap is v2.
+   */
+  kemPub?: Uint8Array;
+}
+
+/** Where a wrap goes (bound into a v2 wrap key; v1 uses `keyScope` only). */
+export interface WrapTarget {
+  /** 32-byte key scope: `conversation_id` (DM) or `computeChannelScope(id)`. */
+  keyScope: Uint8Array;
+  /** `KeyScopeKind.DM` (0) or `KeyScopeKind.Channel` (1). */
+  scopeKind: number;
+  /** The envelope's epoch. */
+  epoch: number;
+  /** Recipient device id, hex (64 chars). */
+  deviceId: string;
+}
+
+/**
+ * Raised by {@link wrapKeyForDevice} when only a classic wrap is possible but
+ * `pqRequired` is set (protocol §8.1.6: from activation a device without a
+ * verified KEM key receives no new keys — show "device needs update").
+ */
+export class DeviceNeedsUpdateError extends Error {
+  constructor(public readonly deviceId: string) {
+    super(`device ${deviceId} has no verified KEM key (needs update)`);
+    this.name = 'DeviceNeedsUpdateError';
+  }
+}
+
+/**
+ * Raised by {@link wrapKeyForDevice} when the recipient's `kemPub` cannot be
+ * encapsulated to (fails the ML-KEM modulus check or has a low-order X25519
+ * half). Treat the device like one that needs an update: skip it, never retry
+ * and never fall back to a classic wrap.
+ */
+export class InvalidKemKeyError extends Error {
+  constructor(public readonly deviceId: string) {
+    super(`device ${deviceId} has an invalid KEM key`);
+    this.name = 'InvalidKemKeyError';
+  }
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((x, i) => x === b[i]);
+}
+
+function deviceIdBytes(deviceIdHex: string): Uint8Array {
+  if (!/^[0-9a-fA-F]{64}$/.test(deviceIdHex)) throw new Error('device id must be 64 hex chars');
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i++) out[i] = parseInt(deviceIdHex.slice(i * 2, i * 2 + 2), 16);
+  return out;
+}
+
+/**
+ * Wrap `key` for one device (sdk-js 0.74.0, protocol §8.1): hybrid v2 when the
+ * recipient has a verified `kemPub`, classic v1 otherwise — unless
+ * `pqRequired` (from `PQ_KEM_ACTIVATION_MS`, or a channel whose epoch is
+ * hybrid-only), which throws {@link DeviceNeedsUpdateError} instead of
+ * wrapping classic. A v2 wrap binds the epoch, scope kind and target device
+ * into the wrap key.
+ */
+export function wrapKeyForDevice(
+  key: Uint8Array,
+  recipient: WrapRecipient,
+  target: WrapTarget,
+  opts: { pqRequired: boolean },
+): WrappedKey | WrappedKeyV2 {
+  if (recipient.kemPub) {
+    const binding = {
+      keyScope: target.keyScope,
+      scopeKind: target.scopeKind,
+      epoch: target.epoch,
+      deviceId: deviceIdBytes(target.deviceId),
+    };
+    if (!isValidXwingPublicKey(recipient.kemPub)) throw new InvalidKemKeyError(target.deviceId);
+    return wrapKeyV2(key, recipient.kemPub, binding);
+  }
+  if (opts.pqRequired) throw new DeviceNeedsUpdateError(target.deviceId);
+  return wrapKey(key, recipient.encPub, target.keyScope);
+}
+
+/** This device's unwrap secrets. */
+export interface DeviceUnwrapKeys {
+  /** X25519 `enc_pub` secret (classic wraps). */
+  encPriv: Uint8Array;
+  /** X-Wing seed (hybrid wraps); absent on a device without a KEM key. */
+  kemSeed?: Uint8Array;
+}
+
+/**
+ * Unwrap one wrap addressed to this device, dispatching on `wrapAlg` (absent
+ * = classic v1, 1 = X-Wing v2). Throws on any failure, on an unknown
+ * `wrapAlg`, and on a v2 wrap when this device has no `kemSeed`. **Never falls
+ * back** from one algorithm to the other (protocol §8.1).
+ */
+export function unwrapKeyForDevice(
+  wrap: { ephPub: Uint8Array; nonce: Uint8Array; wrapped: Uint8Array; wrapAlg?: number | null; kemCt?: Uint8Array | null },
+  keys: DeviceUnwrapKeys,
+  target: WrapTarget,
+): Uint8Array {
+  if (wrap.wrapAlg === undefined || wrap.wrapAlg === null) {
+    if (wrap.kemCt) throw new Error('kem_ct without wrap_alg');
+    return unwrapKey({ ephPub: wrap.ephPub, nonce: wrap.nonce, wrapped: wrap.wrapped }, keys.encPriv, target.keyScope);
+  }
+  if (wrap.wrapAlg !== WRAP_ALG_XWING) throw new Error(`unsupported wrap_alg ${wrap.wrapAlg}`);
+  if (!wrap.kemCt) throw new Error('wrap_alg 1 without kem_ct');
+  if (!keys.kemSeed) throw new Error('hybrid wrap but this device has no KEM key');
+  return unwrapKeyV2({ kemCt: wrap.kemCt, nonce: wrap.nonce, wrapped: wrap.wrapped }, keys.kemSeed, {
+    keyScope: target.keyScope,
+    scopeKind: target.scopeKind,
+    epoch: target.epoch,
+    deviceId: deviceIdBytes(target.deviceId),
+  });
+}
+
+function isWrapV2(w: WrappedKey | WrappedKeyV2): w is WrappedKeyV2 {
+  return (w as WrappedKeyV2).kemCt !== undefined;
+}
+
 /** Fields shared by both scopes of {@link ChannelKeyEnvelopeParams}. */
 interface KeyEnvelopeParamsBase {
   /** 32-byte key scope — `conversation_id` for DMs, `computeChannelScope(id)` for channels. */
@@ -132,9 +270,34 @@ interface KeyEnvelopeParamsBase {
   target: string;
   /** Recipient device id — hex of the device Ed25519 signing pubkey. */
   deviceId: string;
-  /** The ECIES-wrapped key from {@link wrapConvKey}. */
-  wrapped: WrappedKey;
+  /**
+   * The wrapped key: classic from {@link wrapConvKey}, or either kind from
+   * {@link wrapKeyForDevice} (a v2 wrap MUST have been made for exactly this
+   * envelope's scope, epoch and device).
+   */
+  wrapped: WrappedKey | WrappedKeyV2;
 }
+
+/**
+ * The PQ gate input every key-envelope builder REQUIRES (sdk-js 0.74.0), so a
+ * caller that does not decide it fails to compile instead of at runtime:
+ *
+ * - `network`: this client's CONFIGURED Klever network ("testnet" /
+ *   "mainnet") — never the `network` a node reports in `/health` (a hostile
+ *   mainnet node could otherwise claim "testnet" and harvest classic wraps).
+ *   The gate is then {@link pqRequiredAt}(network, now); unknown = on.
+ * - `pqRequired`: decide it explicitly; overrides `network`.
+ *
+ * With the gate on, a device without a verified KEM key gets no wrap
+ * ({@link DeviceNeedsUpdateError}). A plain-JS caller that passes neither gets
+ * the gate ON (fail closed). NEVER pass `await client.getNetwork()` here: that
+ * value comes from the node's `/health` (set `ClientConfig.expectedNetwork`
+ * and pass the same configured value).
+ *
+ * A DM `keyTs` later than this device's clock is refused (as the node refuses
+ * `key_ts > envelope timestamp`): show it and retry later, never in a loop.
+ */
+export type PqGate = { network: string; pqRequired?: boolean } | { network?: string; pqRequired: boolean };
 
 /** DM scope (`scopeKind: KeyScopeKind.DM`): no commitment. */
 export interface DmKeyEnvelopeParams extends KeyEnvelopeParamsBase {
@@ -143,7 +306,12 @@ export interface DmKeyEnvelopeParams extends KeyEnvelopeParamsBase {
   peer?: string;
   channelId?: undefined;
   keyCommitment?: undefined;
-  keyTs?: undefined;
+  /**
+   * The `conv_key`'s establishment time (ms), chosen once by its author and the
+   * same in every wrap of that key (protocol §8.1, "DM `key_ts`"). REQUIRED
+   * (sdk-js 0.74.0+) for every DM wrap, classic or hybrid.
+   */
+  keyTs: number;
 }
 
 /**
@@ -173,7 +341,7 @@ export interface ChannelScopeKeyEnvelopeParams extends KeyEnvelopeParamsBase {
  * discriminated on `scopeKind`, so a channel-scope call without
  * `keyCommitment` / `keyTs` fails to type-check.
  */
-export type ChannelKeyEnvelopeParams = DmKeyEnvelopeParams | ChannelScopeKeyEnvelopeParams;
+export type ChannelKeyEnvelopeParams = (DmKeyEnvelopeParams | ChannelScopeKeyEnvelopeParams) & PqGate;
 
 /**
  * Build a signed `ChannelKeyEnvelope` (0x61) delivering one wrapped key to one
@@ -191,10 +359,13 @@ export async function buildChannelKeyEnvelope(
     device_id: p.deviceId.toLowerCase(),
     peer: p.peer ?? null,
     channel_id: p.channelId ?? null,
-    eph_pub: p.wrapped.ephPub,
+    // A hybrid wrap carries an all-zero `eph_pub` (a pre-0.156 node then
+    // refuses it instead of storing a stripped copy; protocol §8.1).
+    eph_pub: isWrapV2(p.wrapped) ? new Uint8Array(32) : p.wrapped.ephPub,
     nonce: p.wrapped.nonce,
     wrapped: p.wrapped.wrapped,
   };
+  const keyTsOk = (ts: number | undefined): ts is number => ts !== undefined && Number.isSafeInteger(ts) && ts > 0;
   if (p.scopeKind === KeyScopeKind.Channel) {
     // STRICT policy (l2-node 0.143.0): a commitment-less channel envelope is
     // only accepted at a legacy epoch; never build one. Validated here with
@@ -213,14 +384,42 @@ export async function buildChannelKeyEnvelope(
     // integer — msgpack encodes a safe integer as uint, never a float.
     payload.key_commitment = p.keyCommitment;
     payload.key_ts = p.keyTs;
-  } else if (p.keyCommitment !== undefined || p.keyTs !== undefined) {
-    throw new Error('keyCommitment/keyTs are channel-scope only');
+  } else {
+    if (p.keyCommitment !== undefined) throw new Error('keyCommitment is channel-scope only');
+    // Every DM wrap carries its key's constant `key_ts` (protocol §8.1 / §8.2.3):
+    // the activation-rotation rule and re-wraps depend on it.
+    if (p.keyTs === undefined) throw new Error('a DM key envelope requires keyTs');
+    if (!keyTsOk(p.keyTs)) throw new Error('DM keyTs must be a positive safe integer (ms)');
+    if (p.keyTs > Date.now()) throw new Error('keyTs must not be in the future');
+    payload.key_ts = p.keyTs;
+  }
+  if (!isWrapV2(p.wrapped) && (p.pqRequired ?? pqRequiredAt(p.network, Date.now()))) {
+    // From activation (always on mainnet; on an unknown or unconfigured
+    // network) a classic wrap is never built: the device needs an update.
+    throw new DeviceNeedsUpdateError(p.deviceId);
+  }
+  if (isWrapV2(p.wrapped)) {
+    // A v2 wrap key binds scope, scope kind, epoch and device: one made for
+    // another envelope could never be opened, so refuse to publish it.
+    const b = p.wrapped.binding;
+    if (!b) throw new Error('hybrid wrap without its binding (make it with wrapKeyForDevice / wrapKeyV2)');
+    if (
+      (!bytesEqual(b.keyScope, p.keyScope) ||
+        b.scopeKind !== p.scopeKind ||
+        BigInt(b.epoch) !== BigInt(p.epoch) ||
+        !bytesEqual(b.deviceId, deviceIdBytes(p.deviceId)))
+    ) {
+      throw new Error('hybrid wrap was made for a different scope, epoch or device');
+    }
+    // After `key_commitment` / `key_ts` (the node's struct order).
+    payload.wrap_alg = WRAP_ALG_XWING;
+    payload.kem_ct = p.wrapped.kemCt;
   }
   return buildEnvelope(signer, MessageType.ChannelKeyEnvelope, payload);
 }
 
-/** Parameters for {@link buildChannelEpochKeyEnvelope}. */
-export interface ChannelEpochKeyEnvelopeParams {
+/** The fields of {@link ChannelEpochKeyEnvelopeParams} besides the {@link PqGate}. */
+export interface ChannelEpochKeyEnvelopeFields {
   /** The channel id (scope = `computeChannelScope(channelId)`). */
   channelId: number;
   /** Key epoch (>= 1). */
@@ -235,11 +434,21 @@ export interface ChannelEpochKeyEnvelopeParams {
   deviceId: string;
   /** Recipient device's X25519 enc pubkey (32 bytes). */
   encPub: Uint8Array;
+  /**
+   * Recipient device's X-Wing `kem_pub` (1216 bytes), verified with
+   * `verifyEncKeyKem` — when given, the wrap is hybrid v2 (sdk-js 0.74.0).
+   */
+  kemPub?: Uint8Array;
 }
+
+/** Parameters for {@link buildChannelEpochKeyEnvelope}: the fields plus the required {@link PqGate}. */
+export type ChannelEpochKeyEnvelopeParams = ChannelEpochKeyEnvelopeFields & PqGate;
 
 /**
  * Build a signed channel-scope `ChannelKeyEnvelope` (0x61) for one device,
- * wrapping `key` to `encPub` (salt = channel scope) and computing the key
+ * wrapping `key` hybrid (v2) to `kemPub` when given, else classic to `encPub`
+ * (salt = channel scope) — classic only while the {@link PqGate} is off,
+ * otherwise {@link DeviceNeedsUpdateError} — and computing the key
  * commitment internally, so the commitment can never disagree with the key.
  * Publish with `OgmaraClient.publishChannelKeyEnvelope`.
  */
@@ -254,14 +463,21 @@ export async function buildChannelEpochKeyEnvelope(
   if (p.key.every((b) => b === 0)) throw new Error('refusing to wrap an all-zero channel key');
   if (!(p.encPub instanceof Uint8Array) || p.encPub.length !== 32) throw new Error('encPub must be 32 bytes');
   const scope = computeChannelScope(p.channelId);
+  const pqRequired = p.pqRequired ?? pqRequiredAt(p.network, Date.now());
   return buildChannelKeyEnvelope(signer, {
+    pqRequired,
     keyScope: scope,
     scopeKind: KeyScopeKind.Channel,
     epoch: p.epoch,
     target: p.target,
     deviceId: p.deviceId,
     channelId: p.channelId,
-    wrapped: wrapConvKey(p.key, p.encPub, scope),
+    wrapped: wrapKeyForDevice(
+      p.key,
+      { encPub: p.encPub, kemPub: p.kemPub },
+      { keyScope: scope, scopeKind: KeyScopeKind.Channel, epoch: p.epoch, deviceId: p.deviceId },
+      { pqRequired },
+    ),
     keyCommitment: computeKeyCommitment(scope, p.epoch, p.keyTs, p.key),
     keyTs: p.keyTs,
   });

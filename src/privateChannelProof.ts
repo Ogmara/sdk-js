@@ -43,7 +43,8 @@
 import { decode } from '@msgpack/msgpack';
 import * as ed from '@noble/ed25519';
 import { keccak_256 } from '@noble/hashes/sha3.js';
-import { addressToPubkey, encBindClaim } from './encryption';
+import { addressToPubkey, encBindClaim, encBindClaimV2, KEM_ALG_XWING, KEM_PUB_HEX_LEN } from './encryption';
+import { isValidXwingPublicKey } from './xwing';
 import { base64ToBytes } from './invite';
 import { MessageType, PROTOCOL_VERSION } from './types';
 import type {
@@ -342,10 +343,27 @@ function decodeEnvelope(raw: Uint8Array): DecodedEnvelope | string {
   let version: unknown, msgType: unknown, msgId: unknown, author: unknown, timestamp: unknown;
   let lamport: unknown, payload: unknown, signature: unknown, relayPath: unknown;
   if (Array.isArray(obj)) {
-    if (obj.length < 8 || obj.length > 9) return 'not_an_envelope';
+    if (obj.length < 8) return 'not_an_envelope';
+    // Signature agility (protocol §3.1 / §4.1.7): in the array form ANY
+    // element after the ninth (`sig_alg`, `signer_pk`), nil included, counts
+    // as present and is refused like the node does. 11 is the most there is.
+    if (obj.length > 11) return 'not_an_envelope';
+    if (obj.length > 9) return 'unsupported_sig_alg';
     [version, msgType, msgId, author, timestamp, lamport, payload, signature, relayPath] = obj;
   } else if (obj && typeof obj === 'object' && !(obj instanceof Uint8Array)) {
     const o = obj as Record<string, unknown>;
+    // Map form: an explicit nil reads as absent; any other value of
+    // `sig_alg` / `signer_pk` (0 included), or the keys given by index, is
+    // the node's neutral `unsupported_sig_alg` refusal. Nothing is admitted yet.
+    // Keys 9 / 10 are the same fields given by index; like the node, an
+    // explicit nil reads as absent. (The decoder cannot tell an integer key 9
+    // from a string "9", so a non-nil string "9" is refused where the node
+    // ignores it — stricter, and the signature is still checked either way.)
+    for (const k of ['sig_alg', 'signer_pk', '9', '10']) {
+      if (Object.prototype.hasOwnProperty.call(o, k) && o[k] !== null && o[k] !== undefined) {
+        return 'unsupported_sig_alg';
+      }
+    }
     ({
       version,
       msg_type: msgType,
@@ -395,7 +413,10 @@ function decodeEnvelope(raw: Uint8Array): DecodedEnvelope | string {
  * signature, ≤ 64 relay hops, exact `expectedType`, recomputed msg_id
  * (network-bound) and the signature in BOTH accepted forms — the plain Ogmara
  * preimage (`Keccak-256("ogmara-msg:" + …)`) and the Klever-message wrapping
- * of the same bytes (extension / K5 wallets). Claim-signed types
+ * of the same bytes (extension / K5 wallets). A present `sig_alg` /
+ * `signer_pk` (protocol §4.1.7) is refused as `unsupported_sig_alg`, like the
+ * node; a REPEATED map key is not detected here (the decoder keeps the last).
+ * Claim-signed types
  * (DeviceDelegation, DeviceEncBinding, DeviceEncRevoke) are refused: their
  * signature does not cover the envelope.
  *
@@ -596,7 +617,9 @@ export type EncKeyBindingVerdict =
  * Verify that an enc-key directory row (`GET /users/{address}/enc-keys`) is
  * bound to `wallet`: when `bound: true`, `wallet_signature` must be the
  * wallet's Klever-message signature over
- * `ogmara-enc-bind:{network}:{enc_pub}:{device_id}:{wallet}:{ts}`. A row
+ * `ogmara-enc-bind:{network}:{enc_pub}:{device_id}:{wallet}:{ts}` — or, for a
+ * row served `claim_version: 2` (l2-node 0.156.0+), over the v2 claim with the
+ * row's `kem_alg` / `kem_pub` at `ts`. A row
  * served `bound: false` (pre-0.142.0) yields `unbound`; a `bound: true` row
  * whose signature does not verify, a revoked row, or a malformed one yields
  * `invalid` — never wrap a key to it.
@@ -610,6 +633,9 @@ export async function verifyEncKeyBinding(
     if (!record || typeof record !== 'object') return { status: 'invalid', reason: 'malformed' };
     if (record.revoked === true) return { status: 'invalid', reason: 'revoked' };
     if (!hexToBytes32(record.enc_pub)) return { status: 'invalid', reason: 'bad_enc_pub' };
+    // A v2 row the node no longer marks bound (its KEM key was retired by a
+    // revoke) is not a pre-0.142 legacy row: never trust it as `unbound`.
+    if (record.bound !== true && record.claim_version === 2) return { status: 'invalid', reason: 'v2_not_bound' };
     if (record.bound !== true) return { status: 'unbound' };
     if (!isWalletAddress(wallet)) return { status: 'invalid', reason: 'bad_wallet' };
     if (!hexToBytes32(record.device_id)) return { status: 'invalid', reason: 'bad_device_id' };
@@ -617,11 +643,83 @@ export async function verifyEncKeyBinding(
     if (ts === null) return { status: 'invalid', reason: 'bad_ts' };
     const sig = typeof record.wallet_signature === 'string' ? base64ToBytes(record.wallet_signature) : null;
     if (!sig || sig.length !== 64) return { status: 'invalid', reason: 'bad_signature' };
-    const msg = encBindClaim(record.enc_pub, record.device_id, wallet, ts, network);
+    let msg: string;
+    if (record.claim_version === 2) {
+      if (record.kem_alg !== KEM_ALG_XWING || !isKemPubHex(record.kem_pub)) {
+        return { status: 'invalid', reason: 'bad_kem_fields' };
+      }
+      msg = encBindClaimV2(record.enc_pub, record.device_id, record.kem_alg, record.kem_pub, wallet, ts, network);
+    } else if (record.claim_version === undefined || record.claim_version === 1) {
+      msg = encBindClaim(record.enc_pub, record.device_id, wallet, ts, network);
+    } else {
+      return { status: 'invalid', reason: 'unknown_claim_version' };
+    }
     if (!(await verifyKleverString(sig, msg, addressToPubkey(wallet)))) {
       return { status: 'invalid', reason: 'bad_signature' };
     }
     return { status: 'bound' };
+  } catch {
+    return { status: 'invalid', reason: 'internal_error' };
+  }
+}
+
+function isKemPubHex(h: unknown): h is string {
+  return typeof h === 'string' && h.length === KEM_PUB_HEX_LEN && /^[0-9a-fA-F]+$/.test(h);
+}
+
+/** Result of {@link verifyEncKeyKem}. */
+export type EncKeyKemVerdict =
+  /**
+   * The row's X-Wing key is bound to `wallet` and to this row's device: wrap
+   * v2 to `kemPub` for exactly `deviceId` / `encPub` (never pair it with
+   * another row's device).
+   */
+  | { status: 'bound'; kemPub: Uint8Array; deviceId: string; encPub: string }
+  /** The row has no (served or bound) KEM key: the device needs an update before it can receive hybrid wraps. */
+  | { status: 'none' }
+  /**
+   * Never wrap to it. For `bad_kem_key` (signed but unusable key) show "device
+   * needs update" like `none`, and never retry it (protocol §2.4).
+   */
+  | { status: 'invalid'; reason: string };
+
+/**
+ * Verify a directory row's X-Wing KEM key (sdk-js 0.74.0, protocol §2.4):
+ * `kem_wallet_signature` must be the wallet's Klever-message signature over
+ * `ogmara-enc-bind-v2:{network}:{enc_pub}:{device_id}:{kem_alg}:{keccak256(kem_pub)}:{wallet}:{kem_ts}`.
+ * Only a `bound` result may be wrapped to (wrap v2); never wrap v2 to a key
+ * this did not return. A row without `kem_bound: true` is `none`. Check
+ * {@link verifyEncKeyBinding} too: a KEM key never makes an invalid row usable.
+ */
+export async function verifyEncKeyKem(
+  record: DeviceEncKeyRecord,
+  wallet: string,
+  network: string,
+): Promise<EncKeyKemVerdict> {
+  try {
+    if (!record || typeof record !== 'object') return { status: 'invalid', reason: 'malformed' };
+    if (record.revoked === true) return { status: 'invalid', reason: 'revoked' };
+    if (record.kem_bound !== true || record.kem_pub == null) return { status: 'none' };
+    if (record.kem_alg !== KEM_ALG_XWING) return { status: 'invalid', reason: 'unsupported_kem_alg' };
+    if (!isKemPubHex(record.kem_pub)) return { status: 'invalid', reason: 'bad_kem_pub' };
+    if (!isWalletAddress(wallet)) return { status: 'invalid', reason: 'bad_wallet' };
+    if (!hexToBytes32(record.enc_pub)) return { status: 'invalid', reason: 'bad_enc_pub' };
+    if (!hexToBytes32(record.device_id)) return { status: 'invalid', reason: 'bad_device_id' };
+    const kemTs = asSafeU64(record.kem_ts);
+    if (kemTs === null || kemTs === 0) return { status: 'invalid', reason: 'bad_kem_ts' };
+    const sig = typeof record.kem_wallet_signature === 'string' ? base64ToBytes(record.kem_wallet_signature) : null;
+    if (!sig || sig.length !== 64) return { status: 'invalid', reason: 'bad_kem_signature' };
+    const msg = encBindClaimV2(record.enc_pub, record.device_id, record.kem_alg, record.kem_pub, wallet, kemTs, network);
+    if (!(await verifyKleverString(sig, msg, addressToPubkey(wallet)))) {
+      return { status: 'invalid', reason: 'bad_kem_signature' };
+    }
+    const kemPub = new Uint8Array(record.kem_pub.length / 2);
+    for (let i = 0; i < kemPub.length; i++) kemPub[i] = parseInt(record.kem_pub.slice(i * 2, i * 2 + 2), 16);
+    // A correctly signed key that can't be encapsulated to (bad ML-KEM
+    // modulus, low-order X25519 half) is never `bound`: nothing could be
+    // wrapped to it, and a member could plant one to stall key distribution.
+    if (!isValidXwingPublicKey(kemPub)) return { status: 'invalid', reason: 'bad_kem_key' };
+    return { status: 'bound', kemPub, deviceId: record.device_id.toLowerCase(), encPub: record.enc_pub.toLowerCase() };
   } catch {
     return { status: 'invalid', reason: 'internal_error' };
   }

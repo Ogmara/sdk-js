@@ -43,8 +43,15 @@ export {
   encRevokeClaim,
   buildDeviceEncBinding,
   buildDeviceEncRevoke,
+  // Device KEM key + binding v2 (sdk-js 0.74.0, protocol §2.4)
+  KEM_ALG_XWING,
+  KEM_PUB_HEX_LEN,
+  generateDeviceKemKey,
+  kemPublicKeyHex,
+  encBindClaimV2,
 } from './encryption';
 export type {
+  DeviceKemKey,
   DeviceEncKeypair,
   WalletSignFn,
   DeviceEncBindingParams,
@@ -59,11 +66,32 @@ export {
   wrapKey,
   wrapKeyWith,
   unwrapKey,
+  // Hybrid wrap v2 (sdk-js 0.74.0, protocol §8.1)
+  wrapKeyV2,
+  wrapKeyV2With,
+  unwrapKeyV2,
+  WRAP_ALG_XWING,
   AEAD_NONCE_LEN,
   AEAD_TAG_LEN,
   KEY_LEN,
 } from './crypto';
-export type { WrappedKey } from './crypto';
+export type { WrappedKey, WrappedKeyV2, WrapV2Binding } from './crypto';
+// X-Wing hybrid KEM (ML-KEM-768 + X25519), sdk-js 0.74.0, protocol §8.1
+export {
+  xwingKeygen,
+  xwingEncaps,
+  xwingDecaps,
+  xwingRandomSeed,
+  isValidXwingPublicKey,
+  XWING_SEED_LEN,
+  XWING_PUBLIC_KEY_LEN,
+  XWING_CIPHERTEXT_LEN,
+  XWING_ESEED_LEN,
+  XWING_SHARED_SECRET_LEN,
+} from './xwing';
+export type { XWingEncapsulation } from './xwing';
+// PQ_KEM_ACTIVATION_MS per network (protocol §8.1.6), compiled in, never taken from a node
+export { PQ_KEM_ACTIVATION_MS, pqKemActivationMs, pqRequiredAt, pqActivationMatches } from './pqActivation';
 export {
   KeyScopeKind,
   dmContentAad,
@@ -72,6 +100,10 @@ export {
   decryptDmContent,
   wrapConvKey,
   unwrapConvKey,
+  wrapKeyForDevice,
+  unwrapKeyForDevice,
+  DeviceNeedsUpdateError,
+  InvalidKemKeyError,
   buildChannelKeyEnvelope,
   buildChannelEpochKeyEnvelope,
   buildEncryptedDirectMessage,
@@ -86,10 +118,15 @@ export type {
   DmKeyEnvelopeParams,
   ChannelScopeKeyEnvelopeParams,
   ChannelEpochKeyEnvelopeParams,
+  ChannelEpochKeyEnvelopeFields,
+  PqGate,
   EncryptedDmParams,
   EncryptedDmEditParams,
   EncryptedChannelMessageParams,
   EncryptedChannelEditParams,
+  WrapRecipient,
+  WrapTarget,
+  DeviceUnwrapKeys,
 } from './dm';
 export {
   MEDIA_AAD,
@@ -113,6 +150,7 @@ export {
   verifyDeviceClaimObject,
   deviceClaimCovers,
   verifyEncKeyBinding,
+  verifyEncKeyKem,
   verifyPrivateMemberProof,
   memberProofBundle,
   filterVerifiedMembers,
@@ -133,6 +171,7 @@ export type {
   VerifiedDeviceClaim,
   DeviceClaimObjectVerification,
   EncKeyBindingVerdict,
+  EncKeyKemVerdict,
   PrivateMemberProofBundle,
   PrivateMemberProofContext,
   PrivateMemberProofResult,
@@ -203,7 +242,7 @@ export { parseCommand } from './commands';
 export type { ParsedCommand, CommandMessage } from './commands';
 export { validateBotDescriptor, validateButtons } from './envelope';
 export type { PowChallenge, PowSolution, PowResult } from './pow';
-export { WsSubscription, subscribe } from './ws';
+export { WsSubscription, subscribe, NetworkMismatchError } from './ws';
 export type { WsOptions } from './ws';
 export {
   buildEnvelope, buildChatMessage, buildNewsPost, buildNewsComment, buildProfileUpdate,
@@ -211,9 +250,9 @@ export {
   computeConversationId, computeChannelScope, buildChannelCreate, buildChannelUpdate, buildChannelJoin,
   buildChannelLeave, buildChannelDelete, buildChannelMute, buildChannelUnmute,
   buildChatEdit, buildChatDelete, buildChatReaction,
-  buildDmEdit, buildDmDelete, buildDmReaction,
+  buildDmDelete, buildDmReaction,
   buildNewsEdit, buildNewsDelete,
-  buildSettingsSync, buildKeyVaultSync, buildReport, buildCounterVote, buildDeviceRevocation,
+  buildSettingsSync, buildKeyVaultSync, buildKeyVaultSyncV2, buildReport, buildCounterVote, buildDeviceRevocation,
   buildDeletionRequest, buildInvite,
 } from './envelope';
 // Private-channel join gate (l2-node 0.140.0+): invite decoding (UNVERIFIED,
@@ -243,10 +282,49 @@ export {
   sealKeyVault,
   openKeyVault,
   emptyKeyring,
+  keyringToPlaintext,
+  keyringFromPlaintext,
   renameProtoKey,
   renameProtoKeysInVaultPlaintext,
 } from './keyVault';
 export type { VaultKeyring } from './keyVault';
+// Key vault v2: random root key + slots (sdk-js 0.74.0, protocol §2.5.1)
+export {
+  VAULT_V2_FORMAT_VERSION,
+  VAULT_SLOT_SIG_ED25519,
+  VAULT_SLOT_RECOVERY_CODE,
+  VAULT_SLOT_DEVICE_KEM,
+  VAULT_SLOT_WALLET_SECRET,
+  VAULT_V2_MAX_SLOTS,
+  VAULT_V2_MAX_HEADER_BYTES,
+  deriveVaultKeksFromSig,
+  recoveryCodeKek,
+  formatRecoveryCode,
+  generateRecoveryCode,
+  parseRecoveryCode,
+  newVaultRootKey,
+  sealVaultSlot,
+  openVaultSlot,
+  sealSigSlot,
+  sealRecoverySlot,
+  mintVaultV2Header,
+  encodeVaultV2Header,
+  decodeVaultV2Header,
+  sealKeyVaultV2,
+  openKeyVaultV2,
+  mergeVaultKeyrings,
+} from './keyVaultV2';
+export type {
+  VaultV2Slot,
+  VaultV2Header,
+  KeyVaultV2SyncData,
+  KeyVaultV2Response,
+  VaultKeysFromSig,
+  RecoveryCodeParse,
+  VaultV2HeaderDecode,
+  VaultV2Unlock,
+  VaultV2Open,
+} from './keyVaultV2';
 export {
   ChannelKeyring,
   ChannelKeyringError,

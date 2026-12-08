@@ -78,7 +78,7 @@ describe('epoch-arbitration golden vectors (l2-node 0.143.0)', () => {
         f.key_commitment_hex
           ? buildChannelKeyEnvelope(s, {
               keyScope: fromHex(f.key_scope_hex), scopeKind: f.scope_kind, epoch: f.epoch, target: f.target,
-              deviceId: f.device_id, channelId: f.channel_id, wrapped,
+              deviceId: f.device_id, channelId: f.channel_id, wrapped, network: V.network,
               keyCommitment: fromHex(f.key_commitment_hex), keyTs: f.key_ts,
             })
           : // The builder refuses commitment-less channel envelopes (STRICT); reproduce the raw form.

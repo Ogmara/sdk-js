@@ -50,7 +50,9 @@
  * adopt a non-member's key — every adopted wrap is author-verified).
  */
 import { decode } from '@msgpack/msgpack';
-import { unwrapKey, KEY_LEN } from './crypto';
+import { KEY_LEN, WRAP_ALG_XWING } from './crypto';
+import { DeviceNeedsUpdateError, InvalidKemKeyError, unwrapKeyForDevice } from './dm';
+import { XWING_CIPHERTEXT_LEN } from './xwing';
 import { computeChannelScope } from './envelope';
 import { base64ToBytes } from './invite';
 import { MessageType } from './types';
@@ -114,7 +116,7 @@ function bytesEq(a: Uint8Array, b: Uint8Array): boolean {
 /** Positional (array-form) field order of the node's `ChannelKeyEnvelopePayload`. */
 const KEY_ENVELOPE_FIELDS = [
   'key_scope', 'scope_kind', 'epoch', 'target', 'device_id', 'peer', 'channel_id',
-  'eph_pub', 'nonce', 'wrapped', 'key_commitment', 'key_ts',
+  'eph_pub', 'nonce', 'wrapped', 'key_commitment', 'key_ts', 'wrap_alg', 'kem_ct',
 ] as const;
 
 function decodeKeyEnvelopePayload(payload: Uint8Array): Record<string, unknown> | null {
@@ -161,8 +163,13 @@ export interface VerifyChannelKeyWrapContext {
   network: string;
   /** The channel; the wrap's `key_scope`/`channel_id` must match it. */
   channelId: number;
-  /** Our device's X25519 enc secret (to unwrap). Not retained. */
+  /** Our device's X25519 enc secret (to unwrap classic wraps). Not retained. */
   encPriv: Uint8Array;
+  /**
+   * Our device's X-Wing seed (sdk-js 0.74.0), to unwrap hybrid (`wrap_alg: 1`)
+   * wraps. Without it a hybrid wrap fails `unwrap_failed`. Not retained.
+   */
+  kemSeed?: Uint8Array;
   /** When given, the wrap's epoch must equal it. */
   epoch?: number;
   /**
@@ -238,6 +245,21 @@ export async function verifyChannelKeyWrap(
     if (!rEph || !rNonce || !rWrapped || !bytesEq(rEph, ephPub) || !bytesEq(rNonce, nonce) || !bytesEq(rWrapped, wrapped)) {
       return fail('record_wrap_mismatch');
     }
+    // Wrap algorithm (sdk-js 0.74.0): the signed payload decides; the record
+    // must agree. A hybrid wrap has an all-zero eph_pub and a 1120-byte kem_ct.
+    const wrapAlg = p.wrap_alg === undefined || p.wrap_alg === null ? null : asSafeU64(p.wrap_alg);
+    if (p.wrap_alg !== undefined && p.wrap_alg !== null && wrapAlg === null) return fail('bad_wrap_alg');
+    if (wrapAlg !== null && wrapAlg !== WRAP_ALG_XWING) return fail('unsupported_wrap_alg');
+    const kemCt = p.kem_ct === undefined || p.kem_ct === null ? null : asBytes(p.kem_ct);
+    if (wrapAlg === null) {
+      if (kemCt !== null || record.wrap_alg != null || record.kem_ct != null) return fail('record_wrap_alg_mismatch');
+    } else {
+      if (!kemCt || kemCt.length !== XWING_CIPHERTEXT_LEN) return fail('bad_kem_ct');
+      if (ephPub.some((b) => b !== 0)) return fail('bad_wrap');
+      if (record.wrap_alg !== wrapAlg) return fail('record_wrap_alg_mismatch');
+      const rCt = typeof record.kem_ct === 'string' ? fromHex(record.kem_ct, XWING_CIPHERTEXT_LEN) : null;
+      if (!rCt || !bytesEq(rCt, kemCt)) return fail('record_wrap_mismatch');
+    }
 
     // Commitment + rank (STRICT: commitment-less wraps are never adopted here).
     const commitment = asBytes(p.key_commitment);
@@ -269,9 +291,14 @@ export async function verifyChannelKeyWrap(
     }
     if (!(await ctx.isVerifiedMember(wallet))) return fail('author_not_verified_member');
 
-    // Unwrap and check the key against the signed commitment.
+    // Unwrap (dispatch on wrap_alg, never falling back) and check the key
+    // against the signed commitment.
     try {
-      key = unwrapKey({ ephPub, nonce, wrapped }, ctx.encPriv, scope);
+      key = unwrapKeyForDevice(
+        { ephPub, nonce, wrapped, wrapAlg, kemCt },
+        { encPriv: ctx.encPriv, kemSeed: ctx.kemSeed },
+        { keyScope: scope, scopeKind: 1, epoch, deviceId: ctx.deviceId },
+      );
     } catch {
       return fail('unwrap_failed');
     }
@@ -300,6 +327,12 @@ export interface EpochKeyTarget {
   deviceId: string;
   /** Recipient device X25519 enc pubkey (32 bytes). */
   encPub: Uint8Array;
+  /**
+   * Recipient device's X-Wing `kem_pub` (1216 bytes), verified with
+   * `verifyEncKeyKem` (sdk-js 0.74.0). The `publish` dependency passes it to
+   * `buildChannelEpochKeyEnvelope` so the wrap is hybrid.
+   */
+  kemPub?: Uint8Array;
 }
 
 const targetId = (t: { target: string; deviceId: string }): string => `${t.target}:${t.deviceId.toLowerCase()}`;
@@ -612,6 +645,13 @@ export interface EstablishEpochKeyDeps {
     signingAddress: string;
     /** Our device's X25519 enc pubkey (32 bytes). */
     encPub: Uint8Array;
+    /**
+     * Our device's X-Wing `kem_pub` (1216 bytes), when it has one (sdk-js
+     * 0.74.0). When set, our own wrap is hybrid: `fetchOwnWrap` (e.g.
+     * {@link makeOwnWrapFetcher}) must then get this device's `kemSeed`, or
+     * every own wrap reads as missing. Set it only on a node with `pq_kem_v1`.
+     */
+    kemPub?: Uint8Array;
   };
   /**
    * Node arbitration state (`OgmaraClient.getKeyCommitment`) for `epoch`, or
@@ -994,7 +1034,12 @@ async function establishLocked(
   // A custom event wait is always raced with a plain sleep so it can never hang (W2).
   const wake = (ms: number): Promise<void> =>
     deps.waitForEvent ? Promise.race([deps.waitForEvent(ms), deps.sleep(ms)]) : deps.sleep(ms);
-  const selfTarget: EpochKeyTarget = { target: self.wallet, deviceId: self.deviceId.toLowerCase(), encPub: self.encPub };
+  const selfTarget: EpochKeyTarget = {
+    target: self.wallet,
+    deviceId: self.deviceId.toLowerCase(),
+    encPub: self.encPub,
+    kemPub: self.kemPub,
+  };
   const selfId = targetId(selfTarget);
   const overBudget = (): boolean => deps.now() - startedAt >= o.maxTotalMs;
   const backoff = (n: number): number => Math.min(8_000, o.transientBackoffMs * 2 ** (n - 1));
@@ -1124,6 +1169,11 @@ async function establishLocked(
         guard('publish error');
         if (deps.isFatalError?.(e)) throw e;
         if (e instanceof KeyCommitmentConflictError) return { r: 'conflict' };
+        // The target device can't take a hybrid wrap (no verified KEM key
+        // after activation, or a KEM key that can't be encapsulated to):
+        // skip and report it, never retry it as transient.
+        if (e instanceof DeviceNeedsUpdateError) return { r: 'rejected', code: 'device_needs_update' };
+        if (e instanceof InvalidKemKeyError) return { r: 'rejected', code: 'invalid_kem_key' };
         if (e instanceof KeyEnvelopeRateLimitedError) {
           limited++;
           if (limited > o.rateLimitRetries) return { r: 'transient', reason: 'rate_limited' };

@@ -15,6 +15,7 @@
 import { encode } from '@msgpack/msgpack';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import type { WalletSigner } from './auth';
+import type { KeyVaultV2SyncData } from './keyVaultV2';
 import {
   PROTOCOL_VERSION,
   MessageType,
@@ -39,7 +40,6 @@ import {
   type ChatEditData,
   type ChatDeleteData,
   type ChatReactionData,
-  type DirectMessageEditData,
   type DirectMessageDeleteData,
   type DirectMessageReactionData,
   type NewsEditData,
@@ -831,26 +831,6 @@ function chatReactionPayload(data: ChatReactionData): Record<string, unknown> {
   };
 }
 
-function dmEditPayload(data: DirectMessageEditData, signer: WalletSigner): Record<string, unknown> {
-  const senderAddress = signer.walletAddress ?? signer.address;
-  const conversationId = computeConversationId(senderAddress, data.recipient);
-  // Fail closed like every other nonce in the SDK: never fall back to a
-  // fixed all-zero nonce when no CSPRNG is available.
-  if (typeof crypto === 'undefined' || typeof crypto.getRandomValues !== 'function') {
-    throw new Error('no CSPRNG available');
-  }
-  const nonce = crypto.getRandomValues(new Uint8Array(12));
-  return {
-    target_id: hexToBytes(data.msgId),
-    recipient: data.recipient,
-    conversation_id: conversationId,
-    content: new TextEncoder().encode(data.content),
-    edited_at: Date.now(),
-    nonce,
-    key_epoch: 0,
-  };
-}
-
 function dmDeletePayload(data: DirectMessageDeleteData, signer: WalletSigner): Record<string, unknown> {
   const senderAddress = signer.walletAddress ?? signer.address;
   const conversationId = computeConversationId(senderAddress, data.recipient);
@@ -961,14 +941,6 @@ export async function buildChatReaction(signer: WalletSigner, data: ChatReaction
   return buildEnvelope(signer, MessageType.ChatReaction, chatReactionPayload(data));
 }
 
-/**
- * @deprecated Sends a plaintext DM edit, which l2-node 0.70.0+ rejects (DM edits
- * must be E2E-encrypted). Use `buildEncryptedDmEdit` (dm.ts) with the conv_key.
- */
-export async function buildDmEdit(signer: WalletSigner, data: DirectMessageEditData): Promise<Uint8Array> {
-  return buildEnvelope(signer, MessageType.DirectMessageEdit, dmEditPayload(data, signer));
-}
-
 export async function buildDmDelete(signer: WalletSigner, data: DirectMessageDeleteData): Promise<Uint8Array> {
   return buildEnvelope(signer, MessageType.DirectMessageDelete, dmDeletePayload(data, signer));
 }
@@ -994,6 +966,19 @@ export async function buildSettingsSync(signer: WalletSigner, data: SettingsSync
  *  wallet and stores it per-wallet (LWW). */
 export async function buildKeyVaultSync(signer: WalletSigner, data: KeyVaultSyncData): Promise<Uint8Array> {
   return buildEnvelope(signer, MessageType.KeyVaultSync, keyVaultSyncPayload(data));
+}
+
+/** Build a `KeyVaultSyncV2` (0x3A) envelope carrying a sealed key vault v2
+ *  (protocol §2.5.1; sdk-js 0.74.0). Publish only to a node whose `/health`
+ *  lists `key_vault_v2`. */
+export async function buildKeyVaultSyncV2(signer: WalletSigner, data: KeyVaultV2SyncData): Promise<Uint8Array> {
+  return buildEnvelope(signer, MessageType.KeyVaultSyncV2, {
+    header: data.header,
+    nonce: data.nonce,
+    encrypted_vault: data.encrypted_vault,
+    format_version: data.format_version,
+    updated_at: Math.trunc(data.updated_at ?? Date.now()),
+  });
 }
 
 export async function buildReport(signer: WalletSigner, data: ReportData): Promise<Uint8Array> {

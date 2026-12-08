@@ -18,6 +18,7 @@ import {
   buildKick,
   buildRemoveModerator,
 } from './envelope';
+import { decode as msgpackDecode, encode as msgpackEncode } from '@msgpack/msgpack';
 import { base64ToBytes, bytesToBase64 } from './invite';
 import {
   MAX_VERIFICATIONS_PER_RESPONSE,
@@ -200,6 +201,33 @@ describe('verifyEnvelopeBytes', () => {
       t[i] ^= 0x01;
       expect((await verifyEnvelopeBytes(t, NET)).ok, `flip @${i}`).toBe(false);
     }
+  });
+
+  it('refuses any present sig_alg / signer_pk like the node (§4.1.7), nil reads as absent', async () => {
+    const obj = msgpackDecode(raw()) as Record<string, unknown>;
+    const withFields = (extra: Record<string, unknown>) =>
+      verifyEnvelopeBytes(msgpackEncode({ ...obj, ...extra }), NET);
+    expect((await withFields({})).ok).toBe(true);
+    expect((await withFields({ sig_alg: null, signer_pk: null })).ok).toBe(true);
+    for (const extra of [
+      { sig_alg: 0 },
+      { sig_alg: 7 },
+      { sig_alg: 'x' },
+      { signer_pk: new Uint8Array(32) },
+      { sig_alg: 0, signer_pk: new Uint8Array(32) },
+    ]) {
+      expect(await withFields(extra)).toEqual({ ok: false, reason: 'unsupported_sig_alg' });
+    }
+    // Index keys 9 / 10 read like the named fields: nil = absent, anything else refused.
+    expect((await withFields({ 9: null, 10: null })).ok).toBe(true);
+    expect(await withFields({ 9: 0 })).toEqual({ ok: false, reason: 'unsupported_sig_alg' });
+    expect(await withFields({ 10: new Uint8Array(32) })).toEqual({ ok: false, reason: 'unsupported_sig_alg' });
+    // Positional form: any element after the ninth, nil included, is present.
+    const arr = [obj.version, obj.msg_type, obj.msg_id, obj.author, obj.timestamp, obj.lamport_ts, obj.payload, obj.signature, obj.relay_path];
+    expect((await verifyEnvelopeBytes(msgpackEncode(arr), NET)).ok).toBe(true);
+    expect(await verifyEnvelopeBytes(msgpackEncode([...arr, null]), NET)).toEqual({ ok: false, reason: 'unsupported_sig_alg' });
+    expect(await verifyEnvelopeBytes(msgpackEncode([...arr, 0, null]), NET)).toEqual({ ok: false, reason: 'unsupported_sig_alg' });
+    expect((await verifyEnvelopeBytes(msgpackEncode([...arr, 0, null, 1]), NET)).ok).toBe(false);
   });
 
   it('never throws on garbage', async () => {

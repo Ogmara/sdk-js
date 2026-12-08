@@ -10,6 +10,7 @@
  * `DeviceEncBinding` / `DeviceEncRevoke` envelopes the L2 node verifies.
  */
 import { getPublicKey as x25519GetPublicKey, randomPrivateKey as x25519Random } from './x25519';
+import { XWING_PUBLIC_KEY_LEN, isValidXwingPublicKey, xwingKeygen, xwingRandomSeed } from './xwing';
 import { keccak_256 } from '@noble/hashes/sha3.js';
 import { encode } from '@msgpack/msgpack';
 import { MessageType, MSG_TYPE_NAME, PROTOCOL_VERSION } from './types';
@@ -62,6 +63,42 @@ export function generateDeviceEncKeypair(): DeviceEncKeypair {
 /** Recover the public key hex from a stored 32-byte X25519 secret key. */
 export function encPublicKeyHex(privateKey: Uint8Array): string {
   return toHex(x25519GetPublicKey(privateKey));
+}
+
+// --- device KEM key (X-Wing, protocol §2.4 "Device KEM key", sdk-js 0.74.0) ---
+
+/** `kem_alg` of an X-Wing-768 device KEM key (protocol §2.4). */
+export const KEM_ALG_XWING = 1;
+/** Hex length of an X-Wing `kem_pub` (1216 bytes). */
+export const KEM_PUB_HEX_LEN = XWING_PUBLIC_KEY_LEN * 2;
+
+/** A device's X-Wing KEM key. The seed never leaves the device. */
+export interface DeviceKemKey {
+  /** 32-byte X-Wing seed (the KEM private key). Persist per (account, device) in the device vault; never transmit, never put in the key vault. */
+  seed: Uint8Array;
+  /** 1216-byte X-Wing public key, lowercase hex (2432 chars). Published with a v2 binding. */
+  kemPubHex: string;
+}
+
+/**
+ * Generate a fresh device KEM key: a random 32-byte X-Wing seed per
+ * (account, device), never reused across accounts (§2.4 multi-account rule).
+ */
+export function generateDeviceKemKey(): DeviceKemKey {
+  const seed = xwingRandomSeed();
+  return { seed, kemPubHex: toHex(xwingKeygen(seed)) };
+}
+
+/** Recover the `kem_pub` hex from a stored 32-byte X-Wing seed. */
+export function kemPublicKeyHex(seed: Uint8Array): string {
+  return toHex(xwingKeygen(seed));
+}
+
+function kemPubBytes(kemPubHex: string): Uint8Array {
+  if (kemPubHex.length !== KEM_PUB_HEX_LEN) {
+    throw new Error(`kem_pub must be ${KEM_PUB_HEX_LEN} hex chars, got ${kemPubHex.length}`);
+  }
+  return hexToBytes(kemPubHex);
 }
 
 // --- wallet signature normalization ----------------------------------------
@@ -194,6 +231,26 @@ export function encBindClaim(
   return `ogmara-enc-bind:${network}:${encPubHex.toLowerCase()}:${deviceIdHex.toLowerCase()}:${wallet}:${timestamp}`;
 }
 
+/**
+ * Canonical v2 claim (§2.4, sdk-js 0.74.0) the WALLET signs to bind a device
+ * encryption key TOGETHER with its X-Wing KEM key. `kem_pub` enters as the
+ * lowercase hex of Keccak-256 over its 1216 decoded bytes (never the hex
+ * text). A binding with a KEM key is verified only against this string, one
+ * without only against {@link encBindClaim}; there is no fallback.
+ */
+export function encBindClaimV2(
+  encPubHex: string,
+  deviceIdHex: string,
+  kemAlg: number,
+  kemPubHex: string,
+  wallet: string,
+  timestamp: number,
+  network: string,
+): string {
+  const kemHash = toHex(keccak_256(kemPubBytes(kemPubHex)));
+  return `ogmara-enc-bind-v2:${network}:${encPubHex.toLowerCase()}:${deviceIdHex.toLowerCase()}:${kemAlg}:${kemHash}:${wallet}:${timestamp}`;
+}
+
 /** Canonical claim the WALLET signs to revoke a device encryption key (§2.4). See {@link encBindClaim} for `network`. */
 export function encRevokeClaim(
   encPubHex: string,
@@ -291,6 +348,14 @@ export interface DeviceEncBindingParams {
   network: string;
   /** Defaults to `Date.now()`. Must equal the envelope timestamp the node sees. */
   timestamp?: number;
+  /**
+   * The device's X-Wing `kem_pub` (hex, 2432 chars; sdk-js 0.74.0). When set the
+   * binding is v2 (`kem_alg = 1`, the v2 claim). Publish v2 only to a node whose
+   * `/health` lists `pq_kem_v1`; an older node rejects it. Never bind a second,
+   * different `kem_pub` to an `enc_pub` that already has one — a new KEM key
+   * needs a new `enc_pub` (§2.4).
+   */
+  kemPubHex?: string;
 }
 
 /** Build a wallet-authored `DeviceEncBinding` (0x36) envelope (MessagePack bytes). */
@@ -298,11 +363,28 @@ export async function buildDeviceEncBinding(p: DeviceEncBindingParams): Promise<
   const ts = p.timestamp ?? Date.now();
   const encPub = p.encPubHex.toLowerCase();
   const deviceId = p.deviceIdHex.toLowerCase();
-  const claim = encBindClaim(encPub, deviceId, p.walletAddress, ts, p.network);
+  if (p.kemPubHex === undefined) {
+    const claim = encBindClaim(encPub, deviceId, p.walletAddress, ts, p.network);
+    return buildEncEnvelope(
+      MessageType.DeviceEncBinding,
+      p.walletAddress,
+      { device_id: deviceId, enc_pub: encPub },
+      claim,
+      p.walletSign,
+      ts,
+      p.network,
+    );
+  }
+  const kemPub = p.kemPubHex.toLowerCase();
+  // Never bind a key nobody could encapsulate to: once bound, that enc_pub's
+  // KEM key would stay unusable (recovering needs a new enc_pub, §2.4).
+  if (!isValidXwingPublicKey(kemPubBytes(kemPub))) throw new Error('kem_pub is not a valid X-Wing public key');
+  const claim = encBindClaimV2(encPub, deviceId, KEM_ALG_XWING, kemPub, p.walletAddress, ts, p.network);
   return buildEncEnvelope(
     MessageType.DeviceEncBinding,
     p.walletAddress,
-    { device_id: deviceId, enc_pub: encPub },
+    // `kem_alg` / `kem_pub` after the v1 fields (the node's struct order).
+    { device_id: deviceId, enc_pub: encPub, kem_alg: KEM_ALG_XWING, kem_pub: kemPub },
     claim,
     p.walletSign,
     ts,

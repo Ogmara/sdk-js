@@ -445,9 +445,27 @@ export interface Health {
   /**
    * Protocol features this node supports (l2-node 0.143.0+), e.g.
    * `"key_commitment_v1"` (node-arbitrated channel key epochs). Older nodes
-   * omit it → treat as `[]`.
+   * omit it → treat as `[]`. l2-node 0.156.0+ adds `"pq_kem_v1"` (hybrid
+   * bindings / wraps, dm-sync revision 2) and `"key_vault_v2"` (0x3A).
    */
   features?: string[];
+  /**
+   * l2-node 0.156.0+, diagnostic only: the node's compiled
+   * `PQ_KEM_ACTIVATION_MS`, omitted while the network's value is unset. A
+   * client whose own compiled value differs refuses to wrap on that node
+   * ("node/client mismatch"); it never adopts the node's value.
+   */
+  pq_kem_activation_ms?: number;
+}
+
+/** `/health` feature: hybrid (X-Wing) bindings and wraps, dm-sync revision 2 (l2-node 0.156.0+). */
+export const FEATURE_PQ_KEM_V1 = 'pq_kem_v1';
+/** `/health` feature: key vault v2 (0x3A, `GET /api/v1/key-vault-v2`; l2-node 0.156.0+). */
+export const FEATURE_KEY_VAULT_V2 = 'key_vault_v2';
+
+/** Whether a `/health` response advertises `feature` (an absent list = none). */
+export function nodeSupports(health: Pick<Health, 'features'> | null | undefined, feature: string): boolean {
+  return Array.isArray(health?.features) && health!.features!.includes(feature);
 }
 
 /** Anchor verification status for a network node. */
@@ -762,6 +780,14 @@ export interface ClientConfig {
   nodeUrl: string;
   /** Request timeout in milliseconds (default: 30000). */
   timeout?: number;
+  /**
+   * The Klever network this client is configured for ("testnet" /
+   * "mainnet"). When set, a node whose `/health` reports another network is
+   * refused before anything is signed for it (sdk-js 0.74.0). Pass the same
+   * value as `network` to the key-envelope builders: the PQ gate must never
+   * take its network from a node.
+   */
+  expectedNetwork?: string;
 }
 
 /**
@@ -807,6 +833,8 @@ export const MessageType = {
   DeviceEncRevoke: 0x37,
   // E2E key-recovery vault (P3 / protocol §2.5)
   KeyVaultSync: 0x38,
+  // Key vault v2: random root key + slots (protocol §2.5.1, l2-node 0.156.0+)
+  KeyVaultSyncV2: 0x3A,
   DeletionRequest: 0x50,
   // E2E per-device key delivery (DMs + channels) — spec 8.1.1 / 8.2
   ChannelKeyEnvelope: 0x61,
@@ -1342,6 +1370,26 @@ export interface DeviceEncKeyRecord {
   bound?: boolean;
   /** Standard base64, 64 bytes; present only when `bound` is true. */
   wallet_signature?: string;
+  /**
+   * l2-node 0.156.0+: which claim string `wallet_signature` covers — 1 =
+   * `ogmara-enc-bind:…`, 2 = `ogmara-enc-bind-v2:…` (then `kem_alg`/`kem_pub`
+   * are that binding's). Absent = an older node (v1).
+   */
+  claim_version?: number;
+  /** l2-node 0.156.0+: the device's KEM algorithm (1 = X-Wing-768). */
+  kem_alg?: number;
+  /** l2-node 0.156.0+: the device's X-Wing public key, hex (2432 chars). */
+  kem_pub?: string;
+  /** l2-node 0.156.0+: envelope timestamp of the v2 binding that set `kem_*`. */
+  kem_ts?: number;
+  /** l2-node 0.156.0+: wallet signature (std base64, 64 bytes) over the v2 claim at `kem_ts`. */
+  kem_wallet_signature?: string;
+  /**
+   * l2-node 0.156.0+: `true` when the node verified the KEM key's v2 binding for
+   * this row's `device_id`. Verify it yourself with `verifyEncKeyKem` before
+   * wrapping to `kem_pub`.
+   */
+  kem_bound?: boolean;
 }
 
 /**
@@ -1414,6 +1462,10 @@ export interface KeyEnvelopeRecord {
   nonce: string;
   /** ECIES-wrapped key bytes, hex (48 bytes). */
   wrapped: string;
+  /** l2-node 0.156.0+: `1` for a hybrid X-Wing wrap (then `eph_pub` is all zero); absent = classic. */
+  wrap_alg?: number | null;
+  /** l2-node 0.156.0+: X-Wing ciphertext, hex (2240 chars), for `wrap_alg: 1`. */
+  kem_ct?: string | null;
   epoch: number;
   scope_kind: number;
   /** Wallet that published the envelope. */
@@ -1522,13 +1574,6 @@ export interface ChatReactionData {
   msgId: string; // hex msg_id of target message
   emoji: string;
   remove: boolean;
-}
-
-/** DM edit data. */
-export interface DirectMessageEditData {
-  recipient: string;
-  msgId: string;
-  content: string;
 }
 
 /** DM delete data. */

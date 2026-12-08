@@ -82,7 +82,7 @@ export function sealKeyVault(bk: Uint8Array, keyring: VaultKeyring): KeyVaultSyn
     throw new Error('no CSPRNG available for vault nonce');
   }
   const nonce = crypto.getRandomValues(new Uint8Array(AEAD_NONCE_LEN));
-  const plaintext = new Uint8Array(encode({ conv: protoSafe(keyring.conv), chan: protoSafe(keyring.chan) }));
+  const plaintext = keyringToPlaintext(keyring);
   const encrypted_vault = aeadEncrypt(bk, nonce, plaintext, vaultAad(VAULT_FORMAT_VERSION));
   return { encrypted_vault, nonce, format_version: VAULT_FORMAT_VERSION };
 }
@@ -109,6 +109,20 @@ export function openKeyVault(
     : Uint8Array.from(data.nonce as number[]);
   if (nonce.length !== AEAD_NONCE_LEN) throw new Error('key-vault nonce wrong length');
   const plaintext = aeadDecrypt(bk, nonce, ct, vaultAad(fmt));
+  return keyringFromPlaintext(plaintext);
+}
+
+/**
+ * The keyring's vault plaintext: `msgpack({ conv, chan })`, keeping only
+ * 32-byte values (an own `__proto__` name renamed). Shared by v1 and the
+ * vault v2 body (`./keyVaultV2`, same map and entry names).
+ */
+export function keyringToPlaintext(keyring: VaultKeyring): Uint8Array {
+  return new Uint8Array(encode({ conv: protoSafe(keyring.conv), chan: protoSafe(keyring.chan) }));
+}
+
+/** Decode a vault plaintext (see {@link keyringToPlaintext}). Throws on a malformed one. */
+export function keyringFromPlaintext(plaintext: Uint8Array): VaultKeyring {
   let obj: { conv?: unknown; chan?: unknown };
   try {
     obj = decode(plaintext) as { conv?: unknown; chan?: unknown };

@@ -59,6 +59,14 @@ export function resolveWsUrl(nodeUrl: string, wsPath: string): string {
   return wsUrl;
 }
 
+/** The node reports a different network than the configured `expectedNetwork`. */
+export class NetworkMismatchError extends Error {
+  constructor(public readonly nodeNetwork: string, public readonly expectedNetwork: string) {
+    super(`node network "${nodeNetwork}" does not match the configured "${expectedNetwork}"`);
+    this.name = 'NetworkMismatchError';
+  }
+}
+
 /** Options for creating a WebSocket subscription. */
 export interface WsOptions {
   /** Node URL (HTTP). Converted to ws:// or wss:// automatically. */
@@ -79,6 +87,12 @@ export interface WsOptions {
   onError?: (error: Error) => void;
   /** Wallet signer for authenticated WS (omit for public WS). */
   signer?: WalletSigner;
+  /**
+   * The Klever network this client is configured for (sdk-js 0.74.0). When
+   * set, a node whose `/health` reports another network is refused before
+   * anything is signed for it: the subscription closes and `onError` fires.
+   */
+  expectedNetwork?: string;
   /** Auto-reconnect on disconnect (default: true). */
   autoReconnect?: boolean;
   /** Initial reconnect delay in ms (default: 1000). */
@@ -182,6 +196,9 @@ export class WsSubscription {
     if (!health.node_id || !health.network) {
       throw new Error('node /health did not return node_id/network — node too old for host-bound auth');
     }
+    if (this.options.expectedNetwork !== undefined && health.network !== this.options.expectedNetwork) {
+      throw new NetworkMismatchError(health.network, this.options.expectedNetwork);
+    }
     this.nodeBinding = { network: health.network, nodeId: health.node_id };
     return this.nodeBinding;
   }
@@ -261,6 +278,14 @@ export class WsSubscription {
             // Surface WHY auth failed instead of silently looping (this was the
             // blind spot behind the reconnect storm). The backoff is NOT reset
             // here, so repeated failures back off instead of hammering the node.
+            if (err instanceof NetworkMismatchError) {
+              // A configuration error, not a transient one: never sign for
+              // this node, never reconnect to it.
+              this.closed = true;
+              ws.close();
+              this.options.onError?.(err);
+              return;
+            }
             console.warn('[ogmara-ws] WS auth failed; will reconnect with backoff:', err);
             ws.close(); // triggers onclose → scheduleReconnect
             return;

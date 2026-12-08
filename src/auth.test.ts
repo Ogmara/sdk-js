@@ -175,3 +175,28 @@ describe('WalletSigner', () => {
     ).rejects.toThrow('Expected 32-byte');
   });
 });
+
+// Fixed Klever-message vector computed OUTSIDE this codebase (OpenSSL 3.6
+// `dgst -keccak-256` + `pkeyutl -sign` Ed25519, 2026-12-07), so a drift in
+// the SDK's keccak / prefix / Ed25519 libraries fails here instead of
+// silently changing every vault key and wallet claim. Key = RFC 8032 test 1.
+// Message = the vault claim (`ogmara-keyvault-v1`), whose signature is the
+// vault KDF input: it must never change.
+describe('Klever message signing — independent vector', () => {
+  const SEED = '9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60';
+  const PUB = 'd75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a';
+  const HASH = 'f8c6e541ba0f967b6a162fe5db4df20dde748f82054f342d5acfe98f7270fb25';
+  const SIG =
+    '44859923e3a7909629af0d76407b171105ff47f79da5cff0c9a4da314d232d68' +
+    'cc02dff5fc82a9ef2123ce9b50e60c4b8a038476580760560e07557303cab10d';
+  const MSG = new TextEncoder().encode('ogmara-keyvault-v1');
+  const hex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+
+  it('reproduces the hash and the signature byte for byte', async () => {
+    const signer = await WalletSigner.fromHex(SEED);
+    expect(signer.publicKeyHex).toBe(PUB);
+    expect(hex(kleverHash(MSG))).toBe(HASH);
+    expect(hex(await signer.signKleverMessage(MSG))).toBe(SIG);
+    expect(await ed.verifyAsync(hexToU8(SIG), hexToU8(HASH), hexToU8(PUB))).toBe(true);
+  });
+});

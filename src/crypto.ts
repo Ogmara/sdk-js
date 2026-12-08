@@ -8,12 +8,13 @@
  * of the SDK never couples to a specific package API:
  * - **AEAD:** XChaCha20-Poly1305, 24-byte nonce (`@noble/ciphers`)
  * - **KDF:**  HKDF-SHA256 (`@noble/hashes`)
- * - **DH:**   X25519 (vendored `./x25519`, constant-time-ish; see that file)
+ * - **DH:**   X25519 (`./x25519`, on `tweetnacl` since 0.74.0; see that file)
+ * - **KEM:**  X-Wing (ML-KEM-768 + X25519, `./xwing`) for wrap v2 (§8.1)
  *
  * `@noble/ciphers` is a DIRECT dependency of every consumer (web/desktop/mobile),
  * mirroring how `@noble/hashes` is handled — a transitive-only `@noble` dep is not
- * reliably present in a `file:`-linked consumer's node_modules (the reason
- * `./x25519` is vendored). The `.js` subpath is required by its `exports` map.
+ * reliably present in a `file:`-linked consumer's node_modules. The `.js`
+ * subpath is required by its `exports` map.
  *
  * Every function is deterministic given its inputs; randomness is injected by the
  * caller ({@link wrapKey} is the one convenience that draws fresh randomness) so
@@ -27,6 +28,7 @@ import {
   getSharedSecret as x25519GetShared,
   randomPrivateKey as x25519Random,
 } from './x25519';
+import { XWING_CIPHERTEXT_LEN, xwingDecaps, xwingEncaps } from './xwing';
 
 /** XChaCha20-Poly1305 nonce length (bytes). 24 bytes makes random nonces safe at message scale. */
 export const AEAD_NONCE_LEN = 24;
@@ -173,6 +175,142 @@ export function unwrapKey(w: WrappedKey, recipientPriv: Uint8Array, context: Uin
   } finally {
     wk.fill(0);
     shared.fill(0);
+  }
+  if (pt.length !== KEY_LEN) throw new Error('unwrapped key has wrong length');
+  return pt;
+}
+
+// --- Wrap v2: hybrid X-Wing (protocol §8.1, sdk-js 0.74.0) ---
+
+/** `wrap_alg` of a hybrid X-Wing wrap (protocol §8.1.6). Absent = classic v1. */
+export const WRAP_ALG_XWING = 1;
+
+/** Domain label of wrap v2: the HKDF `info` prefix AND the AEAD `aad` prefix. */
+const KEYWRAP_V2_LABEL = new TextEncoder().encode('ogmara-keywrap-v2');
+
+/** A symmetric key wrapped to a device's X-Wing KEM key (wrap v2, §8.1). */
+export interface WrappedKeyV2 {
+  /** X-Wing ciphertext, 1120 bytes (`kem_ct`). */
+  kemCt: Uint8Array;
+  /** AEAD nonce (24 bytes). */
+  nonce: Uint8Array;
+  /** Wrapped key bytes: 48 (`KEY_LEN + AEAD_TAG_LEN`). */
+  wrapped: Uint8Array;
+  /**
+   * The binding the wrap was made for (set by {@link wrapKeyV2With}; never
+   * serialized). Envelope builders refuse a wrap whose binding differs from
+   * the envelope's scope, epoch or device.
+   */
+  binding?: WrapV2Binding;
+}
+
+/** Where a wrap v2 belongs: bound into the wrap key so it can't be replayed elsewhere. */
+export interface WrapV2Binding {
+  /** `key_scope` (32 bytes): the HKDF salt, as in v1. */
+  keyScope: Uint8Array;
+  /** `scope_kind`: 0 = DM, 1 = channel. */
+  scopeKind: number;
+  /** The envelope's epoch (u64). */
+  epoch: number | bigint;
+  /** The target device id, raw 32 bytes. */
+  deviceId: Uint8Array;
+}
+
+function wrapV2Info(b: WrapV2Binding): Uint8Array {
+  if (b.keyScope.length !== 32) throw new Error('wrap v2 key_scope must be 32 bytes');
+  if (b.deviceId.length !== 32) throw new Error('wrap v2 device_id must be 32 bytes');
+  if (!Number.isInteger(b.scopeKind) || b.scopeKind < 0 || b.scopeKind > 255) {
+    throw new Error('wrap v2 scope_kind must be a byte');
+  }
+  const epoch = BigInt(b.epoch);
+  if (epoch < 0n || epoch > 0xffffffffffffffffn) throw new Error('wrap v2 epoch must be a u64');
+  const info = new Uint8Array(KEYWRAP_V2_LABEL.length + 1 + 8 + 32);
+  info.set(KEYWRAP_V2_LABEL, 0);
+  info[KEYWRAP_V2_LABEL.length] = b.scopeKind;
+  new DataView(info.buffer).setBigUint64(KEYWRAP_V2_LABEL.length + 1, epoch, false);
+  info.set(b.deviceId, KEYWRAP_V2_LABEL.length + 9);
+  return info;
+}
+
+function wrapV2Aad(kemCt: Uint8Array): Uint8Array {
+  const aad = new Uint8Array(KEYWRAP_V2_LABEL.length + kemCt.length);
+  aad.set(KEYWRAP_V2_LABEL, 0);
+  aad.set(kemCt, KEYWRAP_V2_LABEL.length);
+  return aad;
+}
+
+/**
+ * Wrap a 32-byte key to a device's X-Wing public key (`kem_pub`, 1216 bytes)
+ * with **caller-supplied** randomness (`eseed` 64 bytes, `nonce` 24 bytes).
+ * Deterministic — FOR KNOWN-ANSWER VECTORS ONLY: reusing an `eseed` or
+ * `nonce` breaks the wrap. Production code calls
+ * {@link wrapKeyV2}. Throws when the recipient key fails X-Wing's checks
+ * (bad ML-KEM key, low-order X25519 half): never wrap to such a device.
+ *
+ * Construction (must stay identical to sdk-rust `wrap_key_v2_with`):
+ * `(kem_ct, ss) = X-Wing.Encaps(kem_pub, eseed)`,
+ * `wk = HKDF-SHA256(ss, salt = key_scope,
+ *       info = "ogmara-keywrap-v2" ‖ scope_kind ‖ epoch_be8 ‖ device_id, 32)`,
+ * `wrapped = AEAD(wk, nonce, k, aad = "ogmara-keywrap-v2" ‖ kem_ct)`.
+ */
+export function wrapKeyV2With(
+  k: Uint8Array,
+  recipientKemPub: Uint8Array,
+  binding: WrapV2Binding,
+  eseed: Uint8Array,
+  nonce: Uint8Array,
+): WrappedKeyV2 {
+  if (k.length !== KEY_LEN) throw new Error(`key to wrap must be ${KEY_LEN} bytes`);
+  const info = wrapV2Info(binding);
+  const { ct: kemCt, ss } = xwingEncaps(recipientKemPub, eseed);
+  const wk = hkdfSha256(ss, binding.keyScope, info, KEY_LEN);
+  ss.fill(0);
+  try {
+    const wrapped = aeadEncrypt(wk, nonce, k, wrapV2Aad(kemCt));
+    return {
+      kemCt,
+      nonce,
+      wrapped,
+      binding: {
+        keyScope: binding.keyScope.slice(),
+        scopeKind: binding.scopeKind,
+        epoch: binding.epoch,
+        deviceId: binding.deviceId.slice(),
+      },
+    };
+  } finally {
+    wk.fill(0);
+  }
+}
+
+/** Wrap `k` to a device's X-Wing key with fresh randomness (production path). */
+export function wrapKeyV2(k: Uint8Array, recipientKemPub: Uint8Array, binding: WrapV2Binding): WrappedKeyV2 {
+  const eseed = crypto.getRandomValues(new Uint8Array(64));
+  const nonce = randomNonce();
+  try {
+    return wrapKeyV2With(k, recipientKemPub, binding, eseed, nonce);
+  } finally {
+    eseed.fill(0);
+  }
+}
+
+/**
+ * Unwrap a {@link WrappedKeyV2} with the device's 32-byte X-Wing seed and the
+ * SAME binding it was wrapped for. Throws on any failure (wrong seed, epoch,
+ * device, scope, tampered `kem_ct` / nonce / wrapped). Callers MUST NOT fall
+ * back to a classic unwrap when this throws (protocol §8.1).
+ */
+export function unwrapKeyV2(w: WrappedKeyV2, kemSeed: Uint8Array, binding: WrapV2Binding): Uint8Array {
+  if (w.kemCt.length !== XWING_CIPHERTEXT_LEN) throw new Error('wrap v2 kem_ct has the wrong length');
+  const info = wrapV2Info(binding);
+  const ss = xwingDecaps(kemSeed, w.kemCt);
+  const wk = hkdfSha256(ss, binding.keyScope, info, KEY_LEN);
+  ss.fill(0);
+  let pt: Uint8Array;
+  try {
+    pt = aeadDecrypt(wk, w.nonce, w.wrapped, wrapV2Aad(w.kemCt));
+  } finally {
+    wk.fill(0);
   }
   if (pt.length !== KEY_LEN) throw new Error('unwrapped key has wrong length');
   return pt;

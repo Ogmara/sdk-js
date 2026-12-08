@@ -12,7 +12,7 @@ import { WalletSigner, buildDeviceClaim } from './auth';
 import { OgmaraClient } from './client';
 import { generateDeviceEncKeypair } from './encryption';
 import { x25519Public } from './crypto';
-import { buildChannelEpochKeyEnvelope, buildChannelKeyEnvelope, KeyScopeKind, wrapConvKey } from './dm';
+import { buildChannelEpochKeyEnvelope, buildChannelKeyEnvelope, DeviceNeedsUpdateError, InvalidKemKeyError, KeyScopeKind, wrapConvKey } from './dm';
 import { computeChannelScope } from './envelope';
 import { bytesToBase64 } from './invite';
 import {
@@ -77,7 +77,7 @@ async function setup() {
   const key = new Uint8Array(32).fill(7);
   const keyTs = Date.now() - 1000;
   const env = await buildChannelEpochKeyEnvelope(author, {
-    channelId: CH, epoch: 3, key, keyTs, target: me.address, deviceId: myDeviceId,
+    network: NET, channelId: CH, epoch: 3, key, keyTs, target: me.address, deviceId: myDeviceId,
     encPub: x25519Public(myDev.privateKey),
   });
   const ctx = {
@@ -106,14 +106,19 @@ describe('channel key envelope builders', () => {
   it('scopeKind=1 requires both fields; DM refuses them', async () => {
     const s = await walletSigner();
     const wrapped = wrapConvKey(new Uint8Array(32).fill(1), x25519Public(generateDeviceEncKeypair().privateKey), SCOPE);
-    const base = { keyScope: SCOPE, scopeKind: KeyScopeKind.Channel, epoch: 1, target: s.address, deviceId: 'aa'.repeat(32), channelId: CH, wrapped };
+    const base = { network: NET, keyScope: SCOPE, scopeKind: KeyScopeKind.Channel, epoch: 1, target: s.address, deviceId: 'aa'.repeat(32), channelId: CH, wrapped };
     await expect(buildChannelKeyEnvelope(s, base)).rejects.toThrow(/keyCommitment/);
     await expect(buildChannelKeyEnvelope(s, { ...base, keyCommitment: new Uint8Array(32).fill(1) })).rejects.toThrow(/keyTs/);
     await expect(buildChannelKeyEnvelope(s, { ...base, keyTs: 5 })).rejects.toThrow(/keyCommitment/);
     await expect(buildChannelKeyEnvelope(s, { ...base, keyCommitment: new Uint8Array(32), keyTs: 5 })).rejects.toThrow(/non-zero/);
     await expect(buildChannelKeyEnvelope(s, { ...base, keyCommitment: new Uint8Array(32).fill(1), keyTs: Date.now() + 60_000 })).rejects.toThrow(/future/);
     await expect(buildChannelKeyEnvelope(s, { ...base, keyCommitment: new Uint8Array(32).fill(1), keyTs: 5 })).resolves.toBeInstanceOf(Uint8Array);
-    await expect(buildChannelKeyEnvelope(s, { ...base, scopeKind: KeyScopeKind.DM, keyTs: 5 })).rejects.toThrow(/channel-scope only/);
+    // DM scope: `key_ts` is allowed since sdk-js 0.74.0 (protocol §8.1 "DM
+    // `key_ts`"), `key_commitment` stays channel-scope only.
+    await expect(buildChannelKeyEnvelope(s, { ...base, scopeKind: KeyScopeKind.DM, keyTs: 5 })).resolves.toBeInstanceOf(Uint8Array);
+    await expect(
+      buildChannelKeyEnvelope(s, { ...base, scopeKind: KeyScopeKind.DM, keyCommitment: new Uint8Array(32).fill(1) } as never),
+    ).rejects.toThrow(/channel-scope only/);
   });
 });
 
@@ -150,7 +155,7 @@ describe('verifyChannelKeyWrap', () => {
       revocations: [],
     };
     const env = await buildChannelEpochKeyEnvelope(dev, {
-      channelId: CH, epoch: 3, key: s.key, keyTs: s.keyTs, target: s.me.address, deviceId: s.myDeviceId,
+      network: NET, channelId: CH, epoch: 3, key: s.key, keyTs: s.keyTs, target: s.me.address, deviceId: s.myDeviceId,
       encPub: x25519Public(s.myDev.privateKey),
     });
     const ok = await verifyChannelKeyWrap(recordOf(env, s.author.address, dc), s.ctx);
@@ -208,7 +213,7 @@ describe('verifyChannelKeyWrap', () => {
     const s = await setup();
     const realKey = new Uint8Array(32).fill(3);
     const env = await buildChannelKeyEnvelope(s.author, {
-      keyScope: SCOPE, scopeKind: 1, epoch: 3, target: s.me.address, deviceId: s.myDeviceId, channelId: CH,
+      network: NET, keyScope: SCOPE, scopeKind: 1, epoch: 3, target: s.me.address, deviceId: s.myDeviceId, channelId: CH,
       wrapped: wrapConvKey(realKey, x25519Public(s.myDev.privateKey), SCOPE),
       keyCommitment: new Uint8Array(32).fill(0x55), keyTs: s.keyTs,
     });
@@ -220,7 +225,7 @@ describe('verifyChannelKeyWrap', () => {
     const honestC = computeKeyCommitment(SCOPE, 3, s.keyTs, s.key);
     // The attacker even wraps the REAL key (worst case) but claims an earlier key_ts.
     const env = await buildChannelKeyEnvelope(s.author, {
-      keyScope: SCOPE, scopeKind: 1, epoch: 3, target: s.me.address, deviceId: s.myDeviceId, channelId: CH,
+      network: NET, keyScope: SCOPE, scopeKind: 1, epoch: 3, target: s.me.address, deviceId: s.myDeviceId, channelId: CH,
       wrapped: wrapConvKey(s.key, x25519Public(s.myDev.privateKey), SCOPE),
       keyCommitment: honestC, keyTs: s.keyTs - 1000,
     });
@@ -499,6 +504,46 @@ describe('establishEpochKey duplicate / epoch codes', () => {
     expect(publish).toHaveBeenCalledTimes(1);
   });
 
+  it('PQ: own device without a usable KEM key → failed device_needs_update, never retried', async () => {
+    for (const err of [new DeviceNeedsUpdateError('aa'.repeat(32)), new InvalidKemKeyError('aa'.repeat(32))]) {
+      const publish = vi.fn(async () => { throw err; });
+      const r = await establishEpochKey(fakeDeps({ info: none, publish }));
+      expect(r).toMatchObject({
+        kind: 'failed',
+        retryable: false,
+        reason: err instanceof DeviceNeedsUpdateError ? 'device_needs_update' : 'invalid_kem_key',
+      });
+      expect(publish).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('PQ: another member\'s device that cannot take a hybrid wrap is skipped as rejected, published once', async () => {
+    for (const [err, code] of [
+      [(d: string) => new DeviceNeedsUpdateError(d), 'device_needs_update'],
+      [(d: string) => new InvalidKemKeyError(d), 'invalid_kem_key'],
+    ] as const) {
+      const other = { target: 'klv1other', deviceId: 'bb'.repeat(32), encPub: new Uint8Array(32).fill(2) };
+      const calls: string[] = [];
+      const logged: Array<{ step: string; data?: Record<string, unknown> }> = [];
+      const publish = vi.fn(async (t: { deviceId: string }) => {
+        calls.push(t.deviceId);
+        if (t.deviceId === other.deviceId) throw err(t.deviceId);
+        return { status: 'stored' as const };
+      });
+      await establishEpochKey(
+        fakeDeps({
+          info: none,
+          publish: publish as never,
+          listTargets: async () => [other],
+          log: (step: string, data?: Record<string, unknown>) => { logged.push({ step, data }); },
+        }),
+      );
+      expect(calls.filter((d) => d === other.deviceId), code).toHaveLength(1);
+      expect(logged.some((l) => l.step === 'target rejected, skipping' && l.data?.code === code && l.data?.device === other.deviceId), code).toBe(true);
+    }
+  });
+
+
   it('key_epoch_too_far on the own device → failed with epochTooHigh', async () => {
     const r = await establishEpochKey(fakeDeps({ info: none, publish: async () => { throw new KeyEnvelopeRejectedError(400, 'key_epoch_too_far'); } }));
     expect(r).toMatchObject({ kind: 'failed', retryable: false, epochTooHigh: true, reason: 'key_epoch_too_far' });
@@ -773,7 +818,7 @@ describe('audit r45 regressions', () => {
   it('Z3: buildChannelEpochKeyEnvelope refuses an all-zero key', async () => {
     const s = await walletSigner();
     await expect(buildChannelEpochKeyEnvelope(s, {
-      channelId: CH, epoch: 2, key: new Uint8Array(32), keyTs: Date.now() - 10, target: s.address, deviceId: 'aa'.repeat(32), encPub: new Uint8Array(32).fill(3),
+      network: NET, channelId: CH, epoch: 2, key: new Uint8Array(32), keyTs: Date.now() - 10, target: s.address, deviceId: 'aa'.repeat(32), encPub: new Uint8Array(32).fill(3),
     })).rejects.toThrow(/all-zero/);
   });
 
@@ -977,7 +1022,7 @@ describe('audit r45 surviving mutants', () => {
     const s0 = await setup();
     const zero = new Uint8Array(32);
     const env = await buildChannelKeyEnvelope(s0.author, {
-      keyScope: SCOPE, scopeKind: 1, epoch: 3, target: s0.me.address, deviceId: s0.myDeviceId, channelId: CH,
+      network: NET, keyScope: SCOPE, scopeKind: 1, epoch: 3, target: s0.me.address, deviceId: s0.myDeviceId, channelId: CH,
       wrapped: wrapConvKey(zero, x25519Public(s0.myDev.privateKey), SCOPE),
       keyCommitment: computeKeyCommitment(SCOPE, 3, s0.keyTs, zero), keyTs: s0.keyTs,
     });

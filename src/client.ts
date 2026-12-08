@@ -24,6 +24,7 @@ import { stateRecordKey } from './stateProof';
 import { solveChallengeAsync } from './pow';
 import { addressToPubkey } from './encryption';
 import { normalizeHashtag } from './utils';
+import { NetworkMismatchError } from './ws';
 import { normalizeMsgId } from './permalink';
 import { derivePrivateChannelId } from './channelId';
 import {
@@ -66,13 +67,13 @@ import {
   buildChatEdit,
   buildChatDelete,
   buildChatReaction,
-  buildDmEdit,
   buildDmDelete,
   buildDmReaction,
   buildNewsEdit,
   buildNewsDelete,
   buildSettingsSync,
   buildKeyVaultSync,
+  buildKeyVaultSyncV2,
   buildReport,
   buildCounterVote,
   buildDeviceRevocation,
@@ -137,7 +138,6 @@ import type {
   ChatEditData,
   ChatDeleteData,
   ChatReactionData,
-  DirectMessageEditData,
   DirectMessageDeleteData,
   DirectMessageReactionData,
   NewsEditData,
@@ -160,6 +160,7 @@ import type {
   KeyCommitmentInfo,
   PublishChannelKeyResult,
 } from './types';
+import type { KeyVaultV2Response, KeyVaultV2SyncData } from './keyVaultV2';
 import {
   classifyKeyEnvelopeResponse,
   parseKeyCommitmentInfo,
@@ -271,6 +272,7 @@ export async function boundedJson(resp: Response, maxBytes: number = MAX_RESPONS
 export class OgmaraClient {
   private nodeUrl: string;
   private timeout: number;
+  private expectedNetwork?: string;
   private signer?: WalletSigner;
   private knownNodes: string[] = [];
 
@@ -304,6 +306,7 @@ export class OgmaraClient {
   constructor(config: ClientConfig) {
     this.nodeUrl = config.nodeUrl.replace(/\/$/, ''); // strip trailing slash
     this.timeout = config.timeout ?? 30000;
+    this.expectedNetwork = config.expectedNetwork;
   }
 
   /** Set the wallet signer for authenticated endpoints. */
@@ -1629,18 +1632,6 @@ export class OgmaraClient {
     await this.postEnvelope('/api/v1/messages', envelope);
   }
 
-  /**
-   * POST /api/v1/messages — edit a DM (own).
-   * @deprecated Sends plaintext content, which l2-node 0.70.0+ rejects. Build an
-   * encrypted edit with `buildEncryptedDmEdit` (needs the conv_key) and POST it
-   * via `sendDm`, as the web/desktop clients do.
-   */
-  async editDm(recipient: string, msgId: string, content: string): Promise<void> {
-    if (!this.signer) throw new Error('Signer required');
-    const envelope = await buildDmEdit(this.signer, { recipient, msgId, content });
-    await this.postEnvelope(`/api/v1/dm/${encodeURIComponent(recipient)}`, envelope);
-  }
-
   /** POST /api/v1/messages — delete a DM (own). */
   async deleteDm(recipient: string, msgId: string): Promise<void> {
     if (!this.signer) throw new Error('Signer required');
@@ -1718,8 +1709,59 @@ export class OgmaraClient {
     try {
       return await this.getAuthenticated<KeyVaultResponse>('/api/v1/key-vault');
     } catch (e) {
-      if (e instanceof Error && /\(404\)/.test(e.message)) return null;
+      // Only the route's own 404 ("no key vault found") is an empty vault;
+      // any other 404 (a proxy page, a node without the route) is an error —
+      // the first-mint rule reads "v1 verifiably empty" from this.
+      if (e instanceof Error && /^API error \(404\): no key vault found$/.test(e.message)) return null;
       throw e;
+    }
+  }
+
+  /**
+   * POST /api/v1/messages — publish a sealed key vault v2 (`KeyVaultSyncV2`,
+   * 0x3A; sdk-js 0.74.0). Only to a node whose `/health` lists `key_vault_v2`
+   * (`nodeSupports(await client.health(), FEATURE_KEY_VAULT_V2)`); after
+   * publishing, read it back with {@link getKeyVaultV2} and open it before
+   * publishing v1 (protocol §2.5.1 "Read both, merge, write v2").
+   */
+  async syncKeyVaultV2(data: KeyVaultV2SyncData): Promise<void> {
+    if (!this.signer) throw new Error('Signer required');
+    const envelope = await buildKeyVaultSyncV2(this.signer, data);
+    await this.postEnvelope('/api/v1/messages', envelope);
+  }
+
+  /**
+   * GET /api/v1/key-vault-v2 (l2-node 0.156.0+). `found` with the record, or
+   * `not_found` with the node's ADVISORY `dmSyncHead` (`complete` /
+   * `incomplete` / `unknown` — never a mint input, protocol §2.5.1). A
+   * transient error (network, 5xx, auth) is rethrown: never treat it as "no
+   * vault".
+   */
+  async getKeyVaultV2(): Promise<
+    | { status: 'found'; vault: KeyVaultV2Response }
+    | { status: 'not_found'; dmSyncHead: 'complete' | 'incomplete' | 'unknown' }
+  > {
+    if (!this.signer) throw new Error('Signer required');
+    try {
+      const vault = await this.getAuthenticated<KeyVaultV2Response>('/api/v1/key-vault-v2');
+      return { status: 'found', vault };
+    } catch (e) {
+      const m = e instanceof Error ? /^API error \(404\): (.*)$/s.exec(e.message) : null;
+      if (!m) throw e;
+      // Only the route's own body (`{"error":"not_found","dm_sync_head":…}`)
+      // means "no v2 vault". Any other 404 — a node without the route, a
+      // proxy page — is an error, never an empty vault (protocol §2.5.1).
+      let body: { error?: unknown; dm_sync_head?: unknown } | null;
+      try {
+        const parsed: unknown = JSON.parse(m[1]!);
+        body = parsed && typeof parsed === 'object' ? (parsed as { error?: unknown; dm_sync_head?: unknown }) : null;
+      } catch {
+        body = null;
+      }
+      if (!body || body.error !== 'not_found' || !('dm_sync_head' in body)) throw e;
+      const head =
+        body.dm_sync_head === 'complete' || body.dm_sync_head === 'incomplete' ? body.dm_sync_head : 'unknown';
+      return { status: 'not_found', dmSyncHead: head };
     }
   }
 
@@ -2113,6 +2155,9 @@ export class OgmaraClient {
       throw new Error(
         'node /health did not return node_id/network — node too old for host-bound auth',
       );
+    }
+    if (this.expectedNetwork !== undefined && health.network !== this.expectedNetwork) {
+      throw new NetworkMismatchError(health.network, this.expectedNetwork);
     }
     this.nodeBinding = { network: health.network, nodeId: health.node_id };
     return this.nodeBinding;

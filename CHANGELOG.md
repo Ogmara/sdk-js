@@ -5,6 +5,43 @@ All notable changes to the Ogmara JS/TS SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.75.0] - 2026-12-16
+
+### Changed
+
+- **Testnet post-quantum activation set: `PQ_KEM_ACTIVATION_MS.testnet` =
+  `1799366400000` (2027-01-08T00:00:00Z)** (protocol §8.1.6, plan Phase 7). From
+  that instant classic key wraps are refused on testnet (`pqRequiredAt`), and
+  `pqActivationMatches` requires a testnet node to report the same value
+  (l2-node 0.157.0+); a node without it is a mismatch. Mainnet is unchanged (0).
+
+### Added
+
+- `keyPredatesPqActivation(network, keyTs)` — whether a key established at
+  `keyTs` predates the activation (no `key_ts` = pre-activation); always `false`
+  where the activation is 0 or unset.
+- `pqRotationStaggerMs(keyScope, wallet)` and `PQ_ROTATION_STAGGER_MAX_MS` — the
+  spec's `u64_be(Keccak-256(key_scope ‖ wallet)[0..8]) mod 600 000` stagger for
+  private-channel activation rotations triggered by opening a channel or by
+  background work.
+- `OgmaraClient.getKeyMaxEpoch(keyScope, author?)` and
+  `KeyMaxEpochUnsupportedError` — `GET /keys/{scope}/max-epoch` (l2-node
+  0.157.0+): the highest epoch of the own key over all own devices, including
+  ones the directory no longer lists. A node without the endpoint throws
+  `KeyMaxEpochUnsupportedError`; any other failure throws as usual (never read
+  as "no key"), and a malformed value is refused.
+
+### Fixed
+
+- Tests that build classic testnet wraps pin the clock before the activation,
+  so they keep passing after 2027-01-08.
+
+### Security
+
+- Dev dependency (test tooling only, not in the published package): vite 8.4.4
+  via vitest (GHSA-p4f5-76q4-ffq7, dev server RCE when exposed to the network),
+  `npm audit fix`.
+
 ## [0.74.0] - 2026-12-07
 
 Post-quantum hybrid key wrapping and key vault v2 (protocol §2.4, §2.5.1,

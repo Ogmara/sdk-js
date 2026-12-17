@@ -2122,6 +2122,36 @@ export class OgmaraClient {
     );
   }
 
+  /**
+   * Highest epoch of `author`'s key wrapped to ANY of this wallet's devices in a
+   * `keyScope` — including revoked or no longer listed devices (`null` = none).
+   * Pick a fresh DM epoch above it so it never lands on an epoch one of your
+   * own devices already used (protocol §8.2.3). `author` defaults to the own
+   * wallet. l2-node 0.157.0+ (`/health` feature `key_max_epoch_v1`); an older
+   * node throws {@link KeyMaxEpochUnsupportedError}, any other failure throws
+   * as usual — never read a failure as "no key".
+   */
+  async getKeyMaxEpoch(keyScopeHex: string, author?: string): Promise<number | null> {
+    const params = new URLSearchParams();
+    if (author) params.set('author', author);
+    const qs = params.toString();
+    let body: { max_epoch?: unknown };
+    try {
+      body = await this.getAuthenticated<{ max_epoch?: unknown }>(
+        `/api/v1/keys/${encodeURIComponent(keyScopeHex)}/max-epoch${qs ? `?${qs}` : ''}`,
+      );
+    } catch (e) {
+      if (e instanceof Error && /^API error \(404\)/.test(e.message)) throw new KeyMaxEpochUnsupportedError();
+      throw e;
+    }
+    const m = body?.max_epoch;
+    if (m === null || m === undefined) return null;
+    if (typeof m !== 'number' || !Number.isSafeInteger(m) || m < 0) {
+      throw new Error('malformed key max-epoch response');
+    }
+    return m;
+  }
+
   /** Discover nodes from the current home node for failover. */
   async discoverNodes(): Promise<void> {
     const resp = await this.listNodes();
@@ -2510,5 +2540,13 @@ export class OgmaraClient {
     }
 
     this.powVerified = true;
+  }
+}
+
+/** The node predates `GET /keys/{scope}/max-epoch` (l2-node < 0.157.0). */
+export class KeyMaxEpochUnsupportedError extends Error {
+  constructor() {
+    super('node does not support key max-epoch (l2-node 0.157.0+)');
+    this.name = 'KeyMaxEpochUnsupportedError';
   }
 }

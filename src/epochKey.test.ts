@@ -7,9 +7,9 @@
  * itself is exercised by `epochKey.sim.test.ts`.
  */
 import { decode } from '@msgpack/msgpack';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WalletSigner, buildDeviceClaim } from './auth';
-import { OgmaraClient } from './client';
+import { OgmaraClient, KeyMaxEpochUnsupportedError } from './client';
 import { generateDeviceEncKeypair } from './encryption';
 import { x25519Public } from './crypto';
 import { buildChannelEpochKeyEnvelope, buildChannelKeyEnvelope, DeviceNeedsUpdateError, InvalidKemKeyError, KeyScopeKind, wrapConvKey } from './dm';
@@ -39,8 +39,15 @@ const CH = 4294967297;
 const SCOPE = computeChannelScope(CH);
 const toHex = (b: Uint8Array) => Buffer.from(b).toString('hex');
 
+// These tests build CLASSIC testnet wraps on purpose: pin the clock before the
+// testnet post-quantum activation (2027-01-08), so they do not start failing then.
+beforeEach(() => {
+  vi.useFakeTimers({ now: new Date('2026-12-01T00:00:00Z'), toFake: ['Date'] });
+});
+
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 async function walletSigner(): Promise<WalletSigner> {
@@ -305,6 +312,25 @@ describe('OgmaraClient key epoch transport', () => {
     await c.getKeyEnvelope('ab'.repeat(32), 'cd'.repeat(32), '', 2, { proof: true });
     expect(urls.some((u) => u.includes('proof=1') && u.includes('author=&') && u.includes('epoch=2'))).toBe(true);
     expect((await c.health()).features).toEqual(['key_commitment_v1']);
+  });
+
+  it('getKeyMaxEpoch: value, none, old node, failure, malformed', async () => {
+    const scope = 'ab'.repeat(32);
+    let urls = stubFetch(() => ({ status: 200, text: JSON.stringify({ key_scope: scope, author: 'klv1me', max_epoch: 9 }) }));
+    expect(await (await client()).getKeyMaxEpoch(scope)).toBe(9);
+    expect(urls.some((u) => u.endsWith(`/api/v1/keys/${scope}/max-epoch`))).toBe(true);
+    urls = stubFetch(() => ({ status: 200, text: JSON.stringify({ max_epoch: null }) }));
+    expect(await (await client()).getKeyMaxEpoch(scope, 'klv1peer')).toBeNull();
+    expect(urls.some((u) => u.includes('max-epoch?author=klv1peer'))).toBe(true);
+    stubFetch(() => ({ status: 404, text: 'not found' }));
+    await expect((await client()).getKeyMaxEpoch(scope)).rejects.toBeInstanceOf(KeyMaxEpochUnsupportedError);
+    // A real failure is never read as "no key" or as "unsupported".
+    stubFetch(() => ({ status: 500, text: 'internal server error' }));
+    const err = await (await client()).getKeyMaxEpoch(scope).catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err).not.toBeInstanceOf(KeyMaxEpochUnsupportedError);
+    stubFetch(() => ({ status: 200, text: JSON.stringify({ max_epoch: 2 ** 60 }) }));
+    await expect((await client()).getKeyMaxEpoch(scope)).rejects.toThrow(/malformed/);
   });
 });
 

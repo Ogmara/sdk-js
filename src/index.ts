@@ -25,7 +25,7 @@
  * @packageDocumentation
  */
 
-export { OgmaraClient } from './client';
+export { OgmaraClient, KeyMaxEpochUnsupportedError } from './client';
 export {
   WalletSigner,
   buildDeviceClaim,
@@ -91,7 +91,15 @@ export {
 } from './xwing';
 export type { XWingEncapsulation } from './xwing';
 // PQ_KEM_ACTIVATION_MS per network (protocol §8.1.6), compiled in, never taken from a node
-export { PQ_KEM_ACTIVATION_MS, pqKemActivationMs, pqRequiredAt, pqActivationMatches } from './pqActivation';
+export {
+  PQ_KEM_ACTIVATION_MS,
+  PQ_ROTATION_STAGGER_MAX_MS,
+  pqKemActivationMs,
+  pqRequiredAt,
+  pqActivationMatches,
+  keyPredatesPqActivation,
+  pqRotationStaggerMs,
+} from './pqActivation';
 export {
   KeyScopeKind,
   dmContentAad,

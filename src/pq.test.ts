@@ -28,7 +28,14 @@ import * as nacl from './x25519';
 import * as ladder from './x25519Ladder';
 import { isValidXwingPublicKey, xwingKeygen } from './xwing';
 import { InvalidKemKeyError } from './dm';
-import { pqActivationMatches, pqKemActivationMs, pqRequiredAt } from './pqActivation';
+import {
+  PQ_ROTATION_STAGGER_MAX_MS,
+  keyPredatesPqActivation,
+  pqActivationMatches,
+  pqKemActivationMs,
+  pqRequiredAt,
+  pqRotationStaggerMs,
+} from './pqActivation';
 import {
   generateRecoveryCode,
   mergeVaultKeyrings,
@@ -376,23 +383,56 @@ describe('bad KEM keys and wrong bindings', () => {
 });
 
 describe('PQ activation', () => {
-  it('mainnet is hybrid-only, testnet unset, unknown networks fail closed', () => {
+  const TESTNET_ACTIVATION = 1_799_366_400_000; // 2027-01-08T00:00:00Z
+  // Tests below pin the clock; never leave it pinned after a failed assertion.
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('mainnet is hybrid-only, testnet activates 2027-01-08, unknown networks fail closed', () => {
     expect(pqKemActivationMs('mainnet')).toBe(0);
-    expect(pqKemActivationMs('testnet')).toBeNull();
+    expect(pqKemActivationMs('testnet')).toBe(TESTNET_ACTIVATION);
+    expect(new Date(TESTNET_ACTIVATION).toISOString()).toBe('2027-01-08T00:00:00.000Z');
     expect(pqRequiredAt('mainnet', 1)).toBe(true);
-    expect(pqRequiredAt('testnet', Date.now())).toBe(false);
+    expect(pqRequiredAt('testnet', TESTNET_ACTIVATION - 1)).toBe(false);
+    expect(pqRequiredAt('testnet', TESTNET_ACTIVATION)).toBe(true);
     expect(pqRequiredAt('devnet', 1)).toBe(true);
     expect(pqRequiredAt(undefined, 1)).toBe(true);
   });
 
   it('matches the node only on the same value; an omitted value means unset', () => {
-    expect(pqActivationMatches({}, 'testnet')).toBe(true);
+    expect(pqActivationMatches({}, 'testnet')).toBe(false);
     expect(pqActivationMatches({ pq_kem_activation_ms: 5 }, 'testnet')).toBe(false);
+    expect(pqActivationMatches({ pq_kem_activation_ms: TESTNET_ACTIVATION }, 'testnet')).toBe(true);
     expect(pqActivationMatches({ pq_kem_activation_ms: 0 }, 'mainnet')).toBe(true);
     expect(pqActivationMatches({}, 'mainnet')).toBe(false);
   });
 
+  it('keyPredatesPqActivation: testnet keys before the instant (or without key_ts) predate it; never on mainnet', () => {
+    expect(keyPredatesPqActivation('testnet', TESTNET_ACTIVATION - 1)).toBe(true);
+    expect(keyPredatesPqActivation('testnet', TESTNET_ACTIVATION)).toBe(false);
+    expect(keyPredatesPqActivation('testnet', null)).toBe(true);
+    expect(keyPredatesPqActivation('testnet', undefined)).toBe(true);
+    expect(keyPredatesPqActivation('testnet', -5)).toBe(true);
+    expect(keyPredatesPqActivation('mainnet', 1)).toBe(false);
+    expect(keyPredatesPqActivation('mainnet', null)).toBe(false);
+    expect(keyPredatesPqActivation('devnet', 1)).toBe(false); // unknown = active from 0: no rotation
+  });
+
+  it('pqRotationStaggerMs: u64_be(Keccak-256(scope || wallet)[0..8]) mod 600000, deterministic', () => {
+    const scope = new Uint8Array(32).fill(7);
+    const wallet = 'klv1example';
+    const h = keccak_256(new Uint8Array([...scope, ...new TextEncoder().encode(wallet)]));
+    let v = 0n;
+    for (let i = 0; i < 8; i++) v = (v << 8n) | BigInt(h[i]!);
+    expect(pqRotationStaggerMs(scope, wallet)).toBe(Number(v % 600_000n));
+    expect(pqRotationStaggerMs(scope, wallet)).toBeLessThan(PQ_ROTATION_STAGGER_MAX_MS);
+    expect(pqRotationStaggerMs(scope, 'klv1other')).not.toBe(pqRotationStaggerMs(scope, wallet));
+  });
+
   it('buildChannelEpochKeyEnvelope defaults pqRequired from the CONFIGURED network, never the signer\'s', async () => {
+    // A day before the testnet activation: testnet still allows classic wraps.
+    vi.useFakeTimers({ now: TESTNET_ACTIVATION - 86_400_000, toFake: ['Date'] });
     const author = await WalletSigner.generate();
     // The signer's network comes from the node; it must not open the gate.
     author.network = NET;
@@ -409,9 +449,16 @@ describe('PQ activation', () => {
     await expect(buildChannelEpochKeyEnvelope(author, { ...params, network: 'mainnet' })).rejects.toThrow(DeviceNeedsUpdateError);
     await expect(buildChannelEpochKeyEnvelope(author, { ...params, network: NET })).resolves.toBeInstanceOf(Uint8Array);
     await expect(buildChannelEpochKeyEnvelope(author, { ...params, pqRequired: false })).resolves.toBeInstanceOf(Uint8Array);
+    // From the activation instant testnet refuses a classic wrap too.
+    vi.setSystemTime(TESTNET_ACTIVATION + 1000);
+    await expect(
+      buildChannelEpochKeyEnvelope(author, { ...params, keyTs: TESTNET_ACTIVATION, network: NET }),
+    ).rejects.toThrow(DeviceNeedsUpdateError);
+    vi.useRealTimers();
   });
 
   it('the DM / generic builder refuses a classic wrap unless the configured network allows it', async () => {
+    vi.useFakeTimers({ now: TESTNET_ACTIVATION - 86_400_000, toFake: ['Date'] });
     const s = await WalletSigner.generate();
     s.network = NET;
     const target = { keyScope: new Uint8Array(32).fill(3), scopeKind: KeyScopeKind.DM, epoch: 1, deviceId: 'aa'.repeat(32) };
@@ -423,6 +470,7 @@ describe('PQ activation', () => {
     await expect(buildChannelKeyEnvelope(s, base)).rejects.toThrow(DeviceNeedsUpdateError);
     await expect(buildChannelKeyEnvelope(s, { ...base, network: 'mainnet' })).rejects.toThrow(DeviceNeedsUpdateError);
     await expect(buildChannelKeyEnvelope(s, { ...base, network: NET })).resolves.toBeInstanceOf(Uint8Array);
+    vi.useRealTimers();
   });
 
   it('a client pinned to one network refuses a node that reports another', async () => {

@@ -4,6 +4,7 @@
  * Text formatting, URL detection, hashtag extraction.
  */
 
+import { nodeFetch } from './nodeFetch';
 import type { AnchorStatus, Channel } from './types';
 import { isPrivateIpv4, isPrivateIpv6, isPrivateDnsName } from './sc_discovery';
 
@@ -314,16 +315,18 @@ export async function pingNode(
   const validated = validateNodeUrl(nodeUrl, options);
   if (!validated) return Infinity;
 
-  const start = Date.now();
   const controller = new AbortController();
   const timeoutId = setTimeout(() => controller.abort(), timeout);
   try {
-    const resp = await fetch(`${validated}/api/v1/health`, { signal: controller.signal });
+    // Only the last single request counts: a busy node is asked again after a wait.
+    let last = 0;
+    const resp = await nodeFetch(`${validated}/api/v1/health`, { signal: controller.signal }, (ms) => { last = ms; });
+    const answered = Date.now();
     if (!resp.ok) return Infinity;
     // Validate this is actually an L2 node, not a random web server
     const body = await resp.json();
     if (!body || typeof body.version !== 'string') return Infinity;
-    return Date.now() - start;
+    return last + (Date.now() - answered);
   } catch {
     return Infinity;
   } finally {
@@ -362,7 +365,7 @@ export async function discoverAndPingNodes(
   try {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 5000);
-    const resp = await fetch(`${primaryUrl}/api/v1/network/nodes`, {
+    const resp = await nodeFetch(`${primaryUrl}/api/v1/network/nodes`, {
       signal: controller.signal,
     });
     clearTimeout(timeoutId);

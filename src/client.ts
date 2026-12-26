@@ -24,6 +24,7 @@ import { stateRecordKey } from './stateProof';
 import { solveChallengeAsync } from './pow';
 import { addressToPubkey } from './encryption';
 import { normalizeHashtag } from './utils';
+import { nodeFetch } from './nodeFetch';
 import { NetworkMismatchError } from './ws';
 import { normalizeMsgId } from './permalink';
 import { derivePrivateChannelId } from './channelId';
@@ -282,6 +283,8 @@ export class OgmaraClient {
    * the first time an authenticated request is signed, then reused.
    */
   private nodeBinding?: NodeBinding;
+  /** The running request for it: the first loads of an app sign many requests at once. */
+  private nodeBindingInflight?: Promise<NodeBinding>;
 
   /** Whether this client's wallet has been verified (PoW solved or on-chain registered). */
   private powVerified = false;
@@ -1133,7 +1136,7 @@ export class OgmaraClient {
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      const resp = await fetch(url, {
+      const resp = await nodeFetch(url, {
         method: 'POST',
         headers: { ...headers }, // no content-type — FormData sets it with boundary
         body: formData,
@@ -1351,7 +1354,7 @@ export class OgmaraClient {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
     try {
-      const resp = await fetch(url, {
+      const resp = await nodeFetch(url, {
         method: 'POST',
         headers: { ...headers },
         signal: controller.signal,
@@ -1374,7 +1377,7 @@ export class OgmaraClient {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
     try {
-      const resp = await fetch(url, {
+      const resp = await nodeFetch(url, {
         method: 'DELETE',
         headers: { ...headers },
         signal: controller.signal,
@@ -1931,7 +1934,7 @@ export class OgmaraClient {
     let resp: Response;
     try {
       try {
-        resp = await fetch(`${this.nodeUrl}${path}`, {
+        resp = await nodeFetch(`${this.nodeUrl}${path}`, {
           method: 'POST',
           headers: { ...headers, 'content-type': 'application/json' },
           body: JSON.stringify({ addresses }),
@@ -2031,7 +2034,7 @@ export class OgmaraClient {
     try {
       let resp: Response;
       try {
-        resp = await fetch(`${this.nodeUrl}${path}`, {
+        resp = await nodeFetch(`${this.nodeUrl}${path}`, {
           method: 'POST',
           headers: { ...headers, 'content-type': 'application/octet-stream' },
           body: envelopeBytes.buffer.slice(envelopeBytes.byteOffset, envelopeBytes.byteOffset + envelopeBytes.byteLength) as ArrayBuffer,
@@ -2180,6 +2183,12 @@ export class OgmaraClient {
    */
   private async getNodeBinding(): Promise<NodeBinding> {
     if (this.nodeBinding) return this.nodeBinding;
+    this.nodeBindingInflight ??= this.fetchNodeBinding()
+      .finally(() => { this.nodeBindingInflight = undefined; });
+    return this.nodeBindingInflight;
+  }
+
+  private async fetchNodeBinding(): Promise<NodeBinding> {
     const health = await this.getAbsolute<Health>(`${this.nodeUrl}/api/v1/health`);
     if (!health.node_id || !health.network) {
       throw new Error(
@@ -2227,7 +2236,7 @@ export class OgmaraClient {
       // server, not the local HTTP cache, is the only thing allowed to
       // decide what a given signed identity can see. See project memory:
       // cross-account leak, 2026-09-05 (HTTP-cache root cause).
-      const resp = await fetch(url, { headers: { ...headers }, signal: controller.signal, cache: 'no-store' });
+      const resp = await nodeFetch(url, { headers: { ...headers }, signal: controller.signal, cache: 'no-store' });
 
       // Handle PoW challenge: auto-solve and retry once
       if (resp.status === 429 && !this.powVerified) {
@@ -2262,7 +2271,10 @@ export class OgmaraClient {
       if (this.signer) {
         try {
           headers = { ...await this.authHeaders('GET', path) };
-        } catch {
+        } catch (e) {
+          // A busy node is no reason to ask unsigned: the answer would silently lack
+          // what only this wallet may see (private channels in the list).
+          if (e instanceof Error && e.message.startsWith('API error (429)')) throw e;
           headers = {};
         }
       }
@@ -2273,7 +2285,7 @@ export class OgmaraClient {
       // authenticated member) — this is the exact call whose cached
       // response, replayed across a multi-account switch with no re-fetch,
       // handed a brand-new account another account's private channel list.
-      const resp = await fetch(url, { headers, signal: controller.signal, cache: 'no-store' });
+      const resp = await nodeFetch(url, { headers, signal: controller.signal, cache: 'no-store' });
 
       // Handle PoW challenge: auto-solve and retry once
       if (resp.status === 429 && !this.powVerified) {
@@ -2307,7 +2319,7 @@ export class OgmaraClient {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
     try {
-      const resp = await fetch(url, { signal: controller.signal, cache: 'no-store' });
+      const resp = await nodeFetch(url, { signal: controller.signal, cache: 'no-store' });
       if (!resp.ok) {
         const text = await boundedText(resp).catch(() => '');
         throw new Error(`API error (${resp.status}): ${text.slice(0, 200)}`);
@@ -2333,7 +2345,7 @@ export class OgmaraClient {
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      const resp = await fetch(url, {
+      const resp = await nodeFetch(url, {
         method: 'POST',
         headers: {
           ...headers,
@@ -2374,7 +2386,7 @@ export class OgmaraClient {
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      const resp = await fetch(url, {
+      const resp = await nodeFetch(url, {
         method: 'PUT',
         headers: { ...headers, 'content-type': 'application/octet-stream' },
         body: envelopeBytes.buffer.slice(envelopeBytes.byteOffset, envelopeBytes.byteOffset + envelopeBytes.byteLength) as ArrayBuffer,
@@ -2410,7 +2422,7 @@ export class OgmaraClient {
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      const resp = await fetch(url, {
+      const resp = await nodeFetch(url, {
         method: 'DELETE',
         headers: { ...headers, 'content-type': 'application/octet-stream' },
         body: envelopeBytes.buffer.slice(envelopeBytes.byteOffset, envelopeBytes.byteOffset + envelopeBytes.byteLength) as ArrayBuffer,
@@ -2453,7 +2465,7 @@ export class OgmaraClient {
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      const resp = await fetch(url, {
+      const resp = await nodeFetch(url, {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify(body),
@@ -2522,7 +2534,7 @@ export class OgmaraClient {
     };
 
     const url = `${this.nodeUrl}/api/v1/pow/verify`;
-    const resp = await fetch(url, {
+    const resp = await nodeFetch(url, {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(solution),

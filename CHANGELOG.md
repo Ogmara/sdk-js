@@ -5,6 +5,26 @@ All notable changes to the Ogmara JS/TS SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.76.0] - 2026-12-26
+
+### Added
+
+- **A busy node is asked again.** When a node's per-IP limit refuses a request (429, plain
+  text), the client waits and repeats it, up to three times within about 7 s and within the
+  request's own time limit. The node refuses such a request before handling it, so this is
+  safe for writes too. JSON 429 answers (proof of work, per-wallet limits) are returned as
+  before.
+
+### Fixed
+
+- **Requests sent at the same moment asked for the node's identity once each.** Before the
+  first `/health` answer, every signed request sent its own: about 20 at an app start, which
+  used up the node's per-IP allowance. They now share one.
+- `pingNode` and `discoverAndPingNodes` ask a busy node again before they report it as unreachable. The
+  time returned is that of one request, without the waits.
+- A signed client no longer falls back to an unsigned read because the node is busy: the
+  channel list could silently lack private channels. The 429 is returned instead.
+
 ## [0.75.0] - 2026-12-16
 
 ### Changed

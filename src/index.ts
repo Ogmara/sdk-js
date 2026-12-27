@@ -35,6 +35,17 @@ export {
 } from './auth';
 export type { ExternalSigner, AuthHeaders, NodeBinding } from './auth';
 export {
+  buildDeviceDelegationMessage,
+  signDeviceDelegation,
+  verifyDeviceDelegation,
+  encodeDeviceLinkCode,
+  decodeDeviceLinkCode,
+  DEVICE_PROOF_MAX_AGE_SECS,
+  DEVICE_PROOF_MAX_AHEAD_SECS,
+  DEVICE_PERMISSIONS_ALL,
+} from './deviceDelegation';
+export type { DeviceDelegationTerms, DeviceDelegationProof } from './deviceDelegation';
+export {
   generateDeviceEncKeypair,
   encPublicKeyHex,
   normalizeWalletSig,

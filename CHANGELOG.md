@@ -5,6 +5,15 @@ All notable changes to the Ogmara JS/TS SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.77.0] - 2026-12-27
+
+### Added
+
+- **The device's signature for an on-chain link.** From contract 0.13.0 on, `delegateDevice` needs the
+  device's own signature. `signDeviceDelegation` makes it, `verifyDeviceDelegation` checks it before a
+  wallet pays for the transaction, and `encodeDeviceLinkCode` / `decodeDeviceLinkCode` turn it
+  into a code a person can copy to the wallet's app. The usual link through a node (`registerDevice`) is unchanged.
+
 ## [0.76.0] - 2026-12-26
 
 ### Added

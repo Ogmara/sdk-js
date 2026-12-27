@@ -18,7 +18,7 @@
  */
 
 import type { WalletSigner, AuthHeaders, NodeBinding } from './auth';
-import type { PowChallenge } from './pow';
+import type { PowChallenge, PowResult } from './pow';
 import type { StateProof, StateProofQuery } from './stateProof';
 import { stateRecordKey } from './stateProof';
 import { solveChallengeAsync } from './pow';
@@ -269,6 +269,17 @@ export async function boundedJson(resp: Response, maxBytes: number = MAX_RESPONS
   return text ? JSON.parse(text) : undefined;
 }
 
+/** The account a request was made for: `epoch` tells whether it is still the one in use. */
+interface RequestOrigin { epoch: number; account: string }
+
+/** Longest time spent on one proof-of-work challenge. */
+const MAX_POW_MS = 10 * 60_000;
+/** Puzzles solved between two account changes: an account needs one or two (its device, its wallet). */
+const MAX_POW_PER_ACCOUNT = 8;
+/** How often one request is repeated after a proof of work: its device, its wallet, a late refusal. */
+const MAX_POW_TRIES = 3;
+const POW_AGAIN = 'API error (429): the node keeps asking for proof of work';
+
 /** Ogmara SDK client for the L2 node REST API. */
 export class OgmaraClient {
   private nodeUrl: string;
@@ -286,16 +297,23 @@ export class OgmaraClient {
   /** The running request for it: the first loads of an app sign many requests at once. */
   private nodeBindingInflight?: Promise<NodeBinding>;
 
-  /** Whether this client's wallet has been verified (PoW solved or on-chain registered). */
-  private powVerified = false;
+  /** Addresses this node has accepted a proof of work for through this client. */
+  private readonly powDone = new Set<string>();
   /** One-time guard for the getHotTopics-on-old-node warning. */
   private hotTopicsUnsupportedLogged = false;
 
-  /** In-flight PoW solve, shared across concurrent writes so a burst of requests
-   *  (e.g. encrypted-channel key publishes + device binding + mark-read + a send on
-   *  slow Hermes) collapses to ONE challenge/solve instead of issuing many pending
-   *  challenges (which the node rejects with 503 "too many pending challenges"). */
-  private powInflight: Promise<void> | null = null;
+  /**
+   * Running PoW solves by the address the node named, shared across concurrent writes so
+   * a burst of requests collapses to ONE challenge/solve instead of issuing many pending
+   * challenges (the node takes 3 per address, then answers 503). A solve goes on after
+   * an account change: dropping it would leave its challenge pending on the node, and
+   * three of those keep the account from writing until they expire.
+   */
+  private readonly powRunning = new Map<string, { promise: Promise<void>; account: string }>();
+  /** Counts account changes on this client (see {@link withSigner}). */
+  private signerEpoch = 0;
+  /** Puzzles solved since the last account change (bounded by {@link MAX_POW_PER_ACCOUNT}). */
+  private powSolved = 0;
 
   /** Optional callback invoked during PoW solving with progress (hashes computed). */
   onPowProgress?: (hashes: number) => void;
@@ -314,7 +332,13 @@ export class OgmaraClient {
 
   /** Set the wallet signer for authenticated endpoints. */
   withSigner(signer: WalletSigner): this {
+    const prev = this.signer;
     this.signer = signer;
+    if (!prev || prev.address !== signer.address || prev.walletAddress !== signer.walletAddress) {
+      // Requests under way belong to the previous account (assertSameAccount).
+      this.signerEpoch++;
+      this.powSolved = 0;
+    }
     // Wire lazy network resolution (audit 2026-08-16 C1): envelope building
     // happens before any auth header is signed, so the signer resolves its
     // own network on first use via this callback rather than requiring every
@@ -1925,7 +1949,8 @@ export class OgmaraClient {
     return out;
   }
 
-  private async postMemberProofs(channelId: number, addresses: string[], powRetried = false): Promise<MemberProofsResponse> {
+  private async postMemberProofs(channelId: number, addresses: string[], powTries = 0): Promise<MemberProofsResponse> {
+    const origin = this.requestOrigin();
     if (!this.signer) throw new Error('Signer required');
     const path = `/api/v1/channels/${channelId}/member-proofs`;
     const headers = await this.authHeaders('POST', path);
@@ -1944,11 +1969,11 @@ export class OgmaraClient {
       } catch (e) {
         throw new MemberProofsError(0, `member-proofs request failed: ${e instanceof Error ? e.message : String(e)}`);
       }
-      if (resp.status === 429 && !this.powVerified && !powRetried) {
+      if (resp.status === 429 && powTries < MAX_POW_TRIES) {
         const body = await boundedJson(resp).catch(() => null);
         if (body?.error === 'pow_required' && body?.challenge) {
-          await this.ensurePowSolved(body.challenge as PowChallenge, body.address);
-          return this.postMemberProofs(channelId, addresses, true);
+          await this.ensurePowSolved(body.challenge as PowChallenge, body.address, origin);
+          return this.postMemberProofs(channelId, addresses, powTries + 1);
         }
         throw new MemberProofsError(429, 'member-proofs rate limited');
       }
@@ -2022,11 +2047,12 @@ export class OgmaraClient {
    *    key), `KeyEnvelopeRejectedError` (400 etc.; permanent for this
    *    envelope) or `KeyEnvelopeTransientError` (network, timeout, 5xx — the
    *    envelope MAY have landed; retry the SAME key).
-   * A PoW challenge is solved and the request retried once, as everywhere else.
+   * A PoW challenge is solved and the request repeated, as everywhere else.
    */
-  async publishChannelKeyEnvelope(envelopeBytes: Uint8Array, powRetried = false): Promise<PublishChannelKeyResult> {
+  async publishChannelKeyEnvelope(envelopeBytes: Uint8Array, powTries = 0): Promise<PublishChannelKeyResult> {
+    const origin = this.requestOrigin();
     if (!this.signer) throw new Error('Signer required');
-    if (!this.powVerified && this.powInflight) { try { await this.powInflight; } catch { /* surface own error */ } }
+    await this.awaitRunningPow(origin);
     const path = '/api/v1/messages';
     const headers = await this.authHeaders('POST', path);
     const controller = new AbortController();
@@ -2059,12 +2085,12 @@ export class OgmaraClient {
         const msgId = typeof body?.msg_id === 'string' ? body.msg_id : undefined;
         return msgId ? { status, msgId } : { status };
       }
-      if (resp.status === 429 && !this.powVerified && !powRetried) {
+      if (resp.status === 429 && powTries < MAX_POW_TRIES) {
         let body: any = null;
         try { body = text ? JSON.parse(text) : null; } catch { body = null; }
         if (body?.error === 'pow_required' && body?.challenge) {
-          await this.ensurePowSolved(body.challenge as PowChallenge, body.address);
-          return this.publishChannelKeyEnvelope(envelopeBytes, true);
+          await this.ensurePowSolved(body.challenge as PowChallenge, body.address, origin);
+          return this.publishChannelKeyEnvelope(envelopeBytes, powTries + 1);
         }
       }
       const out = classifyKeyEnvelopeResponse(resp.status, text);
@@ -2216,7 +2242,8 @@ export class OgmaraClient {
     return this.signer.signRequest(method, path, binding);
   }
 
-  private async getAuthenticated<T>(path: string): Promise<T> {
+  private async getAuthenticated<T>(path: string, powTries = 0): Promise<T> {
+    const origin = this.requestOrigin();
     if (!this.signer) throw new Error('Signer required');
     const headers = await this.authHeaders('GET', path);
     const url = `${this.nodeUrl}${path}`;
@@ -2239,12 +2266,9 @@ export class OgmaraClient {
       const resp = await nodeFetch(url, { headers: { ...headers }, signal: controller.signal, cache: 'no-store' });
 
       // Handle PoW challenge: auto-solve and retry once
-      if (resp.status === 429 && !this.powVerified) {
-        const body = await boundedJson(resp).catch(() => null);
-        if (body?.error === 'pow_required' && body?.challenge) {
-          await this.ensurePowSolved(body.challenge as PowChallenge, body.address);
-          return this.getAuthenticated(path);
-        }
+      if (resp.status === 429) {
+        await this.solvePowRefusal(resp, origin, powTries);
+        return this.getAuthenticated(path, powTries + 1);
       }
 
       if (!resp.ok) {
@@ -2257,7 +2281,8 @@ export class OgmaraClient {
     }
   }
 
-  private async get<T>(path: string): Promise<T> {
+  private async get<T>(path: string, powTries = 0): Promise<T> {
+    const origin = this.requestOrigin();
     const url = `${this.nodeUrl}${path}`;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
@@ -2288,12 +2313,9 @@ export class OgmaraClient {
       const resp = await nodeFetch(url, { headers, signal: controller.signal, cache: 'no-store' });
 
       // Handle PoW challenge: auto-solve and retry once
-      if (resp.status === 429 && !this.powVerified) {
-        const body = await boundedJson(resp).catch(() => null);
-        if (body?.error === 'pow_required' && body?.challenge) {
-          await this.ensurePowSolved(body.challenge as PowChallenge, body.address);
-          return this.get(path);
-        }
+      if (resp.status === 429) {
+        await this.solvePowRefusal(resp, origin, powTries);
+        return this.get(path, powTries + 1);
       }
 
       if (!resp.ok) {
@@ -2331,13 +2353,14 @@ export class OgmaraClient {
   }
 
   /** POST with envelope bytes (MessagePack binary body). */
-  private async postEnvelope<T>(path: string, envelopeBytes: Uint8Array): Promise<T> {
+  private async postEnvelope<T>(path: string, envelopeBytes: Uint8Array, powTries = 0): Promise<T> {
+    const origin = this.requestOrigin();
     if (!this.signer) throw new Error('Signer required');
 
     // If a PoW solve is already underway, wait for it before sending so we don't
     // issue another pending challenge in parallel (the node caps pending challenges
     // → 503). Once verified, this is a no-op and writes run fully in parallel.
-    if (!this.powVerified && this.powInflight) { try { await this.powInflight; } catch { /* let our own attempt surface any error */ } }
+    await this.awaitRunningPow(origin);
 
     const headers = await this.authHeaders('POST', path);
     const url = `${this.nodeUrl}${path}`;
@@ -2357,13 +2380,9 @@ export class OgmaraClient {
       });
 
       // Handle PoW challenge: auto-solve and retry once
-      if (resp.status === 429 && !this.powVerified) {
-        const body = await boundedJson(resp).catch(() => null);
-        if (body?.error === 'pow_required' && body?.challenge) {
-          await this.ensurePowSolved(body.challenge as PowChallenge, body.address);
-          // Retry the original request with fresh auth headers
-          return this.postEnvelope(path, envelopeBytes);
-        }
+      if (resp.status === 429) {
+        await this.solvePowRefusal(resp, origin, powTries);
+        return this.postEnvelope(path, envelopeBytes, powTries + 1);
       }
 
       if (!resp.ok) {
@@ -2377,9 +2396,10 @@ export class OgmaraClient {
   }
 
   /** PUT with envelope bytes (MessagePack binary body). */
-  private async putEnvelope(path: string, envelopeBytes: Uint8Array): Promise<void> {
+  private async putEnvelope(path: string, envelopeBytes: Uint8Array, powTries = 0): Promise<void> {
+    const origin = this.requestOrigin();
     if (!this.signer) throw new Error('Signer required');
-    if (!this.powVerified && this.powInflight) { try { await this.powInflight; } catch { /* surface own error */ } }
+    await this.awaitRunningPow(origin);
     const headers = await this.authHeaders('PUT', path);
     const url = `${this.nodeUrl}${path}`;
     const controller = new AbortController();
@@ -2395,12 +2415,9 @@ export class OgmaraClient {
       });
 
       // Handle PoW challenge: auto-solve and retry once
-      if (resp.status === 429 && !this.powVerified) {
-        const body = await boundedJson(resp).catch(() => null);
-        if (body?.error === 'pow_required' && body?.challenge) {
-          await this.ensurePowSolved(body.challenge as PowChallenge, body.address);
-          return this.putEnvelope(path, envelopeBytes);
-        }
+      if (resp.status === 429) {
+        await this.solvePowRefusal(resp, origin, powTries);
+        return this.putEnvelope(path, envelopeBytes, powTries + 1);
       }
 
       if (!resp.ok) {
@@ -2413,9 +2430,10 @@ export class OgmaraClient {
   }
 
   /** DELETE with envelope bytes (MessagePack binary body). */
-  private async deleteEnvelope(path: string, envelopeBytes: Uint8Array): Promise<void> {
+  private async deleteEnvelope(path: string, envelopeBytes: Uint8Array, powTries = 0): Promise<void> {
+    const origin = this.requestOrigin();
     if (!this.signer) throw new Error('Signer required');
-    if (!this.powVerified && this.powInflight) { try { await this.powInflight; } catch { /* surface own error */ } }
+    await this.awaitRunningPow(origin);
     const headers = await this.authHeaders('DELETE', path);
     const url = `${this.nodeUrl}${path}`;
     const controller = new AbortController();
@@ -2431,12 +2449,9 @@ export class OgmaraClient {
       });
 
       // Handle PoW challenge: auto-solve and retry once
-      if (resp.status === 429 && !this.powVerified) {
-        const body = await boundedJson(resp).catch(() => null);
-        if (body?.error === 'pow_required' && body?.challenge) {
-          await this.ensurePowSolved(body.challenge as PowChallenge, body.address);
-          return this.deleteEnvelope(path, envelopeBytes);
-        }
+      if (resp.status === 429) {
+        await this.solvePowRefusal(resp, origin, powTries);
+        return this.deleteEnvelope(path, envelopeBytes, powTries + 1);
       }
 
       if (!resp.ok) {
@@ -2454,7 +2469,8 @@ export class OgmaraClient {
    * `this.signer` is by then) and aborted if the client's signer changed
    * during the await for the headers.
    */
-  private async postJson<T>(path: string, body: Record<string, unknown>, signer?: WalletSigner): Promise<T> {
+  private async postJson<T>(path: string, body: Record<string, unknown>, signer?: WalletSigner, powTries = 0): Promise<T> {
+    const origin = this.requestOrigin();
     const s = signer ?? this.signer;
     if (!s) throw new Error('Signer required');
     const binding = await this.getNodeBinding();
@@ -2474,12 +2490,9 @@ export class OgmaraClient {
       });
 
       // Handle PoW challenge: auto-solve and retry once
-      if (resp.status === 429 && !this.powVerified) {
-        const respBody = await boundedJson(resp).catch(() => null);
-        if (respBody?.error === 'pow_required' && respBody?.challenge) {
-          await this.ensurePowSolved(respBody.challenge as PowChallenge, respBody.address);
-          return this.postJson(path, body, signer);
-        }
+      if (resp.status === 429) {
+        await this.solvePowRefusal(resp, origin, powTries);
+        return this.postJson(path, body, signer, powTries + 1);
       }
 
       if (!resp.ok) {
@@ -2492,66 +2505,146 @@ export class OgmaraClient {
     }
   }
 
-  /**
-   * Solve a PoW challenge and submit the solution to the node.
-   *
-   * Called automatically when a 429 pow_required response is received.
-   * After successful verification, sets `powVerified = true` so subsequent
-   * requests don't trigger PoW again.
-   */
-  /**
-   * Solve a PoW challenge, deduplicating concurrent callers. The first caller runs the
-   * solve; everyone else awaits the same in-flight promise. Combined with the pre-fetch
-   * wait in the *Envelope helpers, a burst of writes triggers ONE challenge/solve rather
-   * than N pending challenges (avoids the node's 503 "too many pending challenges").
-   */
-  private async ensurePowSolved(challenge: PowChallenge, resolvedAddress?: string): Promise<void> {
-    if (this.powVerified) return;
-    if (!this.powInflight) {
-      this.powInflight = this.solvePow(challenge, resolvedAddress)
-        .finally(() => { this.powInflight = null; });
-    }
-    await this.powInflight;
+  /** Throws when {@link withSigner} set another account since `epoch` was read. */
+  private assertSameAccount(epoch: number): void {
+    if (this.signerEpoch !== epoch) throw new Error('account changed during the operation; aborted');
   }
 
-  private async solvePow(challenge: PowChallenge, resolvedAddress?: string): Promise<void> {
-    if (!this.signer) throw new Error('Signer required');
+  /** The account a request is made for: signing key plus the wallet it acts for. */
+  private static powAccount(signer: WalletSigner | undefined): string {
+    return `${signer?.address ?? ''}|${signer?.walletAddress ?? ''}`;
+  }
 
+  /** Who a request is made for; read at its START, before any await. */
+  private requestOrigin(): RequestOrigin {
+    return { epoch: this.signerEpoch, account: OgmaraClient.powAccount(this.signer) };
+  }
+
+  /**
+   * Before a write: wait for a solve this account already runs, so the write does
+   * not get a challenge of its own. A failed solve is ignored, the write reports its
+   * own error; but it never goes on under another account than the one that started it.
+   */
+  private async awaitRunningPow(origin: RequestOrigin): Promise<void> {
+    const account = OgmaraClient.powAccount(this.signer);
+    const running = [...this.powRunning.values()].filter((r) => r.account === account);
+    if (running.length === 0) return;
+    await Promise.allSettled(running.map((r) => r.promise));
+    this.assertSameAccount(origin.epoch);
+  }
+
+  /**
+   * A 429: solves the puzzle it carries (the caller then repeats the request), else throws
+   * the API error. `tries` = how often this request was repeated already.
+   */
+  private async solvePowRefusal(resp: Response, origin: RequestOrigin, tries: number): Promise<void> {
+    const text = await boundedText(resp).catch(() => '');
+    let body: any = null;
+    try { body = JSON.parse(text); } catch { body = null; }
+    if (body?.error !== 'pow_required' || !body?.challenge) {
+      throw new Error(`API error (429): ${text.slice(0, 200)}`);
+    }
+    if (tries >= MAX_POW_TRIES) throw new Error(POW_AGAIN);
+    await this.ensurePowSolved(body.challenge as PowChallenge, body.address, origin);
+  }
+
+  /**
+   * Make the account ready to repeat a refused request. One solve runs per account at
+   * a time, whatever addresses the node names: everyone else awaits it. A request is
+   * only repeated for the account it was made for (`origin`). The caller bounds its
+   * repeats, so returning without a solve cannot loop.
+   */
+  private async ensurePowSolved(challenge: PowChallenge, resolvedAddress: string | undefined, origin: RequestOrigin): Promise<void> {
+    const named = typeof resolvedAddress === 'string' && resolvedAddress ? resolvedAddress : null;
+    if (this.signerEpoch !== origin.epoch) {
+      // The refusal arrived after an account change. The request is given up, but its
+      // challenge is solved in the background: left alone it stays pending on the node,
+      // and three of those keep that account from writing until they expire.
+      if (named && !this.powDone.has(named)) {
+        this.runPow(challenge, named, origin.account).catch(() => { /* the next write gets a new one */ });
+      }
+      this.assertSameAccount(origin.epoch);
+    }
+    const signer = this.signer;
+    if (!signer) throw new Error('Signer required');
+    // The address from the node's 429 is the exact author it issued the challenge
+    // for. It can change for one signer: a device is asked as `ogd1…` first and as
+    // its wallet once it is linked, and then needs a second solution.
+    const address = named ?? (signer.walletAddress || signer.address);
+    // A refusal sent before the solution arrived: just repeat the request.
+    if (this.powDone.has(address)) return;
+    try {
+      await this.runPow(challenge, address, OgmaraClient.powAccount(signer));
+    } finally {
+      this.assertSameAccount(origin.epoch);
+    }
+  }
+
+  /** The solve running for this address or account, else a new one for `challenge`. */
+  private async runPow(challenge: PowChallenge, address: string, account: string): Promise<void> {
+    const running = this.powRunning.get(address)
+      ?? [...this.powRunning.values()].find((r) => r.account === account);
+    if (running) return running.promise;
+    if (this.powSolved >= MAX_POW_PER_ACCOUNT) throw new Error(POW_AGAIN);
+    const promise = this.solvePow(challenge, address, account)
+      .finally(() => { this.powRunning.delete(address); });
+    this.powRunning.set(address, { promise, account });
+    return promise;
+  }
+
+  /** Solve a challenge and submit the solution for `address`. */
+  private async solvePow(challenge: PowChallenge, address: string, account: string): Promise<void> {
     this.onPowStart?.();
 
-    const result = await solveChallengeAsync(challenge, this.onPowProgress);
+    // A hostile or misconfigured node can ask for days of work on a phone; our
+    // nodes' challenges expire after 5 minutes.
+    const abort = new AbortController();
+    const limit = setTimeout(() => abort.abort(), MAX_POW_MS);
+    let result: PowResult;
+    try {
+      result = await solveChallengeAsync(challenge, this.onPowProgress, {
+        signal: abort.signal,
+        // The account in use goes first; one that was left goes on slowly meanwhile.
+        pauseMs: () => {
+          const current = OgmaraClient.powAccount(this.signer);
+          return account !== current && [...this.powRunning.values()].some((r) => r.account === current) ? 100 : 0;
+        },
+      });
+    } finally {
+      clearTimeout(limit);
+    }
 
     this.onPowComplete?.(result.elapsed_ms);
 
-    // Use the address from the server's 429 response if provided — it's the
-    // exact resolved_author the node used when issuing the challenge. This
-    // avoids mismatch when device registration hasn't completed yet (node
-    // resolves to ogd1... but client would guess klv1...).
-    const solution = {
-      challenge_id: challenge.challenge_id,
-      address: resolvedAddress || this.signer.walletAddress || this.signer.address,
-      nonce: result.nonce,
-    };
+    const solution = { challenge_id: challenge.challenge_id, address, nonce: result.nonce };
 
     const url = `${this.nodeUrl}/api/v1/pow/verify`;
-    const resp = await nodeFetch(url, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify(solution),
-      cache: 'no-store',
-    });
-
-    if (!resp.ok) {
-      const text = await boundedText(resp).catch(() => '');
-      throw new Error(`PoW verification failed (${resp.status}): ${text.slice(0, 200)}`);
+    // Bounded: every write of this account waits for the answer.
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+    try {
+      const resp = await nodeFetch(url, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(solution),
+        signal: controller.signal,
+        cache: 'no-store',
+      });
+      if (!resp.ok) {
+        const text = await boundedText(resp).catch(() => '');
+        throw new Error(`PoW verification failed (${resp.status}): ${text.slice(0, 200)}`);
+      }
+      const body = await boundedJson(resp);
+      if (!body.ok) {
+        throw new Error(`PoW verification rejected: ${body.error ?? 'unknown'}`);
+      }
+    } finally {
+      clearTimeout(timeoutId);
     }
 
-    const body = await boundedJson(resp);
-    if (!body.ok) {
-      throw new Error(`PoW verification rejected: ${body.error ?? 'unknown'}`);
-    }
-
-    this.powVerified = true;
+    this.powDone.add(address);
+    // The limit is for the account in use; a solve finished for another one is not its.
+    if (account === OgmaraClient.powAccount(this.signer)) this.powSolved++;
   }
 }
 

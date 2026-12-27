@@ -5,6 +5,30 @@ All notable changes to the Ogmara JS/TS SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.77.1] - 2026-12-27
+
+### Added
+
+- `solveChallengeAsync` takes `options.signal` (an `AbortSignal`; it then rejects with `PowAbortedError`) and
+  `options.pauseMs`, the pause after each slice of work.
+
+### Fixed
+
+- **The proof of work for a new wallet blocked an app without a JIT compiler for minutes** (React Native).
+  The solver paused only every 50,000 hashes, which is several seconds on a phone, so every network answer waited.
+  It now pauses about every 12 ms.
+- **The solver is about five times faster without a JIT compiler.** The fixed part of the input is hashed once.
+- **After an account change on the same client, the new account's puzzle was not solved** when the previous
+  account had solved one: its writes were refused. The same happened to a device linked to its wallet later.
+  Solutions now count for the address the node named.
+- A write that waited for the previous account's puzzle fails instead of being sent under the new account. That
+  puzzle is still finished in the background, so the account can write at once when it is used again.
+- Publishing a channel key and reading member proofs are repeated up to three times after a puzzle, like all other
+  requests. One try was too few when a device was linked to its wallet at that moment.
+- A challenge no node can be set to is refused, one that takes more than 10 minutes is given up, and sending the
+  solution has a time limit. Before, all writes could wait without end.
+- A 429 answer that is not a puzzle keeps the node's text in the error.
+
 ## [0.77.0] - 2026-12-27
 
 ### Added

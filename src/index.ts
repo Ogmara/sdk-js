@@ -158,7 +158,7 @@ export {
   mediaToWireAttachment,
 } from './media';
 export type { MediaDescriptor, EncryptedFile } from './media';
-export { solveChallenge, solveChallengeAsync } from './pow';
+export { solveChallenge, solveChallengeAsync, PowAbortedError } from './pow';
 export { derivePrivateChannelId } from './channelId';
 // Private-channel "verify before cover" (sdk-js 0.66.0, l2-node 0.142.0+):
 // client-side verification of member-proofs evidence before wrapping a
@@ -260,7 +260,7 @@ export type {
 export { parseCommand } from './commands';
 export type { ParsedCommand, CommandMessage } from './commands';
 export { validateBotDescriptor, validateButtons } from './envelope';
-export type { PowChallenge, PowSolution, PowResult } from './pow';
+export type { PowChallenge, PowSolution, PowResult, PowSolveOptions } from './pow';
 export { WsSubscription, subscribe, NetworkMismatchError } from './ws';
 export type { WsOptions } from './ws';
 export {

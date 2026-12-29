@@ -158,6 +158,12 @@ export {
   mediaToWireAttachment,
 } from './media';
 export type { MediaDescriptor, EncryptedFile } from './media';
+export {
+  stripMediaMetadata,
+  stripBlobMetadata,
+  MediaMetadataError,
+  MEDIA_METADATA_ERROR_CODE,
+} from './mediaMetadata';
 export { solveChallenge, solveChallengeAsync, PowAbortedError } from './pow';
 export { derivePrivateChannelId } from './channelId';
 // Private-channel "verify before cover" (sdk-js 0.66.0, l2-node 0.142.0+):

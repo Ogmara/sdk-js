@@ -17,6 +17,7 @@
  * ```
  */
 
+import { stripBlobMetadata } from './mediaMetadata';
 import { assertNodeBinding, type WalletSigner, type AuthHeaders, type NodeBinding } from './auth';
 import type { PowChallenge, PowResult } from './pow';
 import type { StateProof, StateProofQuery } from './stateProof';
@@ -1170,6 +1171,13 @@ export class OgmaraClient {
    * Pass `{ encrypted: true }` for an opaque E2E-encrypted blob (P5 / spec 04 §9.4):
    * the node skips its MIME allowlist (which rejects `application/octet-stream`) and
    * stores the ciphertext as-is. Encrypt with {@link encryptFile} first.
+   *
+   * Photos and videos lose their private metadata (place, time, device) before they
+   * leave the device, see {@link stripMediaMetadata}. The `size` in the result is the
+   * size of the cleaned file. With `encrypted: true` the SDK only sees ciphertext, so
+   * call `stripMediaMetadata` yourself before encrypting.
+   *
+   * @throws MediaMetadataError when a photo or video can't be cleaned; nothing is sent.
    */
   async uploadMedia(
     file: Blob,
@@ -1178,8 +1186,9 @@ export class OgmaraClient {
   ): Promise<UploadResult> {
     if (!this.signer) throw new Error('Signer required');
 
+    const body = opts?.encrypted ? file : await stripBlobMetadata(file);
     const formData = new FormData();
-    formData.append('file', file, filename);
+    formData.append('file', body, filename ?? (file as Partial<File>).name);
     if (opts?.encrypted) formData.append('encrypted', '1');
 
     const headers = await this.authHeaders('POST', '/api/v1/media/upload');

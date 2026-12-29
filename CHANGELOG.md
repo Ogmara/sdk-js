@@ -5,6 +5,32 @@ All notable changes to the Ogmara JS/TS SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.79.0] - 2026-12-29
+
+### Security
+
+- **Photos and videos lose their private metadata before the upload.** Nodes store files unchanged, so the place, time
+  and camera in a photo were readable by everyone. `uploadMedia()` now removes them. Pixels, colour profile, animation
+  and orientation stay the same, nothing is recompressed.
+  - Cleaned: JPEG, PNG, WebP, GIF, JPEG XL, HEIC, AVIF, MP4 and MOV. Title and artist tags of M4A files go too.
+  - Subtitles, chapters, 360° projection and HDR gain maps stay. A subtitle track is removed only when it holds camera
+    data (coordinates or recording times), as drones write it. Time code tracks are removed.
+  - Not removed: data that a camera wrote into the video stream itself (except notes in H.264 and H.265), and previews
+    inside HEIC and AVIF. iPhone photos in Apple's own HDR format may lose the HDR effect.
+  - **Refused:** TIFF, camera raw, JPEG 2000, JPEG XR, PSD, and damaged photos or videos. `uploadMedia()` throws
+    `MediaMetadataError` (`code: 'MEDIA_METADATA_NOT_REMOVABLE'`) and sends nothing.
+  - Not cleaned: every other type, for example WebM, AVI, MP3, PDF and SVG.
+  - Files uploaded earlier keep their metadata.
+- **Encrypted uploads: call `stripMediaMetadata(bytes)` before `encryptFile()`.** The SDK can't do it afterwards.
+
+### Added
+
+- `stripMediaMetadata()`, `stripBlobMetadata()`, `MediaMetadataError`, `MEDIA_METADATA_ERROR_CODE`.
+
+### Changed
+
+- The `size` in the answer of `uploadMedia()` can be smaller than the file you passed in. Use it for `size_bytes`.
+
 ## [0.78.1] - 2026-12-29
 
 ### Fixed

@@ -1,6 +1,6 @@
 {
   "name": "@ogmara/sdk",
-  "version": "0.78.1",
+  "version": "0.79.0",
   "description": "Ogmara JS/TS SDK — client library for the Ogmara decentralized chat and news platform",
   "main": "dist/index.js",
   "module": "dist/index.mjs",

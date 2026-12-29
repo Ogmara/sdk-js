@@ -1856,9 +1856,10 @@ export class OgmaraClient {
    * message keys**: without another copy of those keys, old encrypted messages
    * can never be read again on a new device.
    *
-   * Chat messages, direct messages, comments and reposts stay. Call
-   * {@link deleteMessageRequest} for each of them, before this. A node that
-   * misses the request keeps the data.
+   * Everything else stays: chat messages, direct messages, comments and
+   * reposts (call {@link deleteMessageRequest} for each of them), the profile,
+   * linked devices, reactions, follows, bookmarks and channel memberships. A
+   * node that misses the request keeps the data.
    */
   async deleteAllContentRequest(): Promise<void> {
     if (!this.signer) throw new Error('Signer required');

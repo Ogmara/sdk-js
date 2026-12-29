@@ -135,7 +135,7 @@ describe('HEIC and AVIF', () => {
   const build = (method: number, ...extra: Uint8Array[]) => {
     const exif = cat(be32(0), tiff(6));
     const ftyp = box('ftyp', 'heic', [0, 0, 0, 0], 'mif1');
-    const infe = (id: number, type: string) => box('infe', [2, 0, 0, 0], be16(id), [0, 0], type, [0]);
+    const infe = (id: number, type: string) => box('infe', [2, 0, 0, 0], be16(id), [0, 0], type, [0], SECRET);
     const make = (imageAt: number, exifAt: number) => box('meta', [0, 0, 0, 0],
       box('hdlr', zeros(8), 'pict', zeros(13)),
       box('iinf', zeros(4), be16(2), infe(1, 'hvc1'), infe(2, 'Exif')),
@@ -158,12 +158,15 @@ describe('HEIC and AVIF', () => {
   });
 
   it('blanks description and time properties without moving the others', () => {
-    const input = build(0, box('xyzw', SECRET), box('iprp', box('ipco', box('udes', SECRET), box('newp', SECRET), box('irot', [1]))));
+    const paths = box('dinf', box('dref', zeros(4), be32(1), box('url ', zeros(4), SECRET)), box('note', SECRET));
+    const input = build(0, paths, box('xyzw', SECRET), box('iprp', box('ipma', 'links'), box('note', SECRET), box('ipco', box('udes', SECRET), box('newp', SECRET), box('irot', [1]))));
     const out = str(stripMediaMetadata(input));
     expect(out.length).toBe(input.length);
     expect(out).not.toContain(SECRET);
     expect(out).toContain('udes');
     expect(out).toContain('irot\x01');
+    expect(out).toContain('ipmalinks');
+    expect(out).toContain('url \0\0\0\x01');
   });
 
   it('is not slowed down by an index with many text items', () => {
@@ -302,6 +305,34 @@ describe('MP4 and MOV', () => {
     expect(out).not.toContain(SECRET);
     expect(out).toContain('alis\0\0\0\x01');
     expect(out).toContain('config');
+  });
+
+  it('does not read the length of a subtitle as text', () => {
+    for (let size = 60; size < 90; size++) {
+      const line = cat([0, size], '180\xc2\xb0 20\' en el horno'.padEnd(size, '.'));
+      const trak = box('trak', box('tkhd', zeros(20)), box('mdia', box('hdlr', zeros(8), 'sbtl', zeros(12)), box('minf', box('stbl',
+        box('stsz', zeros(8), be32(2), be32(size + 2), be32(size + 2)), box('stsc', zeros(4), be32(1), be32(1), be32(2), be32(1)),
+        box('stco', zeros(4), be32(1), be32(first))))));
+      expect(str(stripMediaMetadata(cat(ftyp, box('mdat', line, line), box('moov', trak))))).toContain(str(cat(line, line)));
+    }
+  });
+
+  it.each([0, 0x421])('keeps the palette of QuickTime videos (seed %i)', (seed) => {
+    const palette = cat(be32(seed), [0, 0, 0, 255], new Uint8Array(2048).fill(7));
+    const entry = box('raw ', zeros(74), [0, 8, 0, 0], palette, box('note', SECRET));
+    const trak = box('trak', box('tkhd', zeros(20)), box('mdia', box('hdlr', zeros(8), 'vide', zeros(12)), box('minf', box('stbl', box('stsd', zeros(4), be32(1), entry)))));
+    const out = str(stripMediaMetadata(cat(ftyp, box('moov', trak))));
+    expect(out).toContain(str(palette));
+    expect(out).not.toContain(SECRET);
+  });
+
+  it('erases unknown boxes inside known ones', () => {
+    const hidden = box('note', SECRET);
+    const trak = box('trak', box('tkhd', zeros(20)), box('edts', box('elst', 'edits'), hidden),
+      box('mdia', box('hdlr', zeros(8), 'vide', zeros(12)), box('minf', box('stbl'))));
+    const out = str(stripMediaMetadata(cat(ftyp, box('moov', box('mvex', box('trex', zeros(24)), hidden), box('clip', box('crgn', 'region'), hidden), trak), box('mfra', box('tfra', 'index'), hidden))));
+    expect(out).not.toContain(SECRET);
+    for (const kept of ['trex', 'tfraindex', 'elstedits', 'crgnregion']) expect(out).toContain(kept);
   });
 
   it('removes notes inside H.264 pictures, keeps captions and lengths', () => {
@@ -489,7 +520,12 @@ describe('what the file is meant to show stays', () => {
         t(1, 'vide', 6, at, box('tref', box('chap', be32(2)))), t(2, 'text', text.length, at + 6)));
     };
     for (const line of ['We meet at 10:30 near the GPS shop.', 'Chapter 12.5', 'It costs 12.50, or 13.75', 'On 2024-05-01 we left',
-      'How long? 12.50 minutes!', 'She lived in a flat. 10.45 was the time', 'I go home. 12.50 euros', 'From 20\xc2\xb0 to 25\xc2\xb0']) {
+      'How long? 12.50 minutes!', 'She lived in a flat. 10.45 was the time', 'I go home. 12.50 euros', 'From 20\xc2\xb0 to 25\xc2\xb0',
+      'Turn it 90\xc2\xb0 2 times',
+      ...["El 1º 10.000 euros", "1º 10.000 €, 2º 5.000 €", "Waschen bei 30° 1.200 Umdrehungen", "At 40° 10,000 people came",
+        "FORNO A 180° 20' E PRONTO", "W PIEKARNIKU 180° 20' W FOLII", "Fase E: 180° 20'", "Horno 180º 20' 5' reposo", "Four 180° 20’ 10’ de repos",
+        "Horno a 180º 20' y listo", "Forno a 180° 20' e pronto", "Bake at 350° 45' until golden", "wash at 30° 40° 60°", "Os 1º 2º e 3º lugares", "El 1º 10 € y el 2º 5 €", "Set it to 20° 30 – 40 minutes", "5° 12 ¿Qué?", "Gol en el 1º 45'"].map((x) => Buffer.from(x).toString('latin1')),
+      'Call 20240501 or 1437215']) {
       const out = str(stripMediaMetadata(build(line)));
       expect(out).toContain(line);
       expect(out).toContain('chap');
@@ -498,7 +534,11 @@ describe('what the file is meant to show stays', () => {
     for (const line of ['F/2.8, SS 60, ISO 100, GPS (13.4050, 52.5200, 20)', '[latitude: 52.5200] [longitude: 13.4050]', 'HOME(13.4050,52.5200)',
       '2024-05-01 14:37:21', '52.520008, 13.404954', 'GNRMC,161313.00,A,4529.87489,N,07337.01215,W', 'A,270519,201555.000,3356.8925,N,08420.2071,W',
       'N:52.520008 E:13.404954', 'N52.520008 E013.404954', 'GPS(E: 13.4050, N: 52.5200)', '+52.5200+013.4050/', '52.520008/13.404954',
-      '01/05/2024 14:37:21', '2024-5-1 14:37:21', '52.520008\xc2\xb0 N', 'N 52\xb031\'12"']) {
+      '01/05/2024 14:37:21', '2024-5-1 14:37:21', '52.520008\xc2\xb0 N', 'N 52\xb031\'12"',
+      ...['N 52°31\'12.5" E 13°24\'18.2"', '52° 31\' 12" N, 13° 24\' 18" E', '52°31.2050\' N 13°24.3000\' E',
+        '52°31′12″N 13°24′18″E', '52º31\'12"N', 'N 52° 31\' sector', '52°31.2\' N sector',
+        "N52° 31.205 E013° 24.300", "N 52°31,205' E 13°24,300'", "52 deg 31' 12.00\" N, 13 deg 24' 18.00\" E", "52˚31'12\"N"].map((x) => Buffer.from(x).toString('latin1')),
+      'lat=52,520008 lon=13,404954', 'DJI 20240501 143721 Z']) {
       const out = str(stripMediaMetadata(build(line)));
       expect(out).not.toContain(line.slice(-9));
       expect(out).not.toContain('chap');

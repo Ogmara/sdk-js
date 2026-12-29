@@ -5,6 +5,15 @@ All notable changes to the Ogmara JS/TS SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.79.1] - 2026-12-29
+
+### Security
+
+- **More camera subtitles are recognised:** coordinates in degrees and minutes (`52°31'12"`, `N52° 31.205`), with a
+  decimal comma (`lat=52,520008`), and recording times without separators (`20240501 143721`). 0.79.0 leaves them in
+  MP4 and MOV files. Lines such as "Bake at 350° 45' until golden" stay.
+- Unknown boxes and text one level deeper in MP4, MOV and HEIC files are removed too.
+
 ## [0.79.0] - 2026-12-29
 
 ### Security

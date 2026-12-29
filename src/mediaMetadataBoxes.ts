@@ -84,6 +84,15 @@ function child(b: Uint8Array, parent: Box | undefined, type: string): Box | unde
   return parent && children(b, parent).find((x) => x.type === type);
 }
 
+function isList(b: Uint8Array, box: Box): boolean {
+  try { children(b, box); return true; } catch { return false; }
+}
+
+/** Erase what follows an early end of a list of boxes; `empty` is where the list starts. */
+function eraseTail(out: Uint8Array, parts: Box[], empty: number, end: number): void {
+  out.fill(0, parts.length ? parts[parts.length - 1].end : empty, end);
+}
+
 /** Turn a box into empty filler of the same size, so that no file offset moves. */
 function blank(out: Uint8Array, box: Box): void {
   out.set([0x66, 0x72, 0x65, 0x65], box.start + 4); // "free"
@@ -244,8 +253,17 @@ const MOVIE_KEEP: Record<string, Set<string>> = {
     'stsd', 'stts', 'ctts', 'cslg', 'stsc', 'stsz', 'stz2', 'stco', 'co64', 'stss', 'stps', 'stsh', 'stdp',
     'sdtp', 'sbgp', 'sgpd', 'subs', 'padb',
   ]),
+  mvex: new Set(['mehd', 'trex', 'trep', 'leva']),
+  edts: new Set(['elst']),
+  tapt: new Set(['clef', 'prof', 'enof']),
+  clip: new Set(['crgn']),
+  matt: new Set(['kmat']),
+  gmhd: new Set(['gmin', 'text']),
+  mfra: new Set(['tfra', 'mfro']),
   traf: new Set(['tfhd', 'tfdt', 'trun', 'sdtp', 'sbgp', 'sgpd', 'subs']),
 };
+/** Display hints a movie can do without; a damaged one is dropped instead of refusing the file. */
+const OPTIONAL = new Set(['edts', 'tapt', 'clip', 'matt', 'gmhd']);
 /** Decoder settings and display hints inside a sample description. */
 const CODEC_KEEP = new Set([
   'avcC', 'hvcC', 'lhvC', 'av1C', 'vpcC', 'vvcC', 'dvcC', 'dvvC', 'dvwC', 'esds', 'glbl', 'd263', 'damr',
@@ -276,13 +294,36 @@ const CAMERA_TEXT = new RegExp([
   // GPS receiver sentences: $GPRMC, or 4529.87489,N,
   '(?:^|[^a-z])G[A-Z](?:RMC|GGA),',
   '\\d{4,5}\\.\\d{2,8},[NSEW](?:,|$)',
-  // 52\u00b031' and 52.520008\u00b0
-  "\\d{1,3}\\xb0 ?\\d{1,2}(?:\\.\\d{1,8})?['\\xe2]",
+  // 52.520008\u00b0
+  // lat=52,520008
+  '(?:^|[^a-z])(?:gps|gnss|lat|latitude|lon|lng|longitude)[^a-z0-9]{0,6}(?:[NSEW][: ]{0,2})?[-+]?\\d{1,3},\\d{4}',
   '\\d{1,3}\\.\\d{4,12} ?\\xc2?\\xb0',
   // 2024-05-01 14:37:21 and 01/05/2024 14:37:21
   '(?:19|20)\\d\\d[-./:]\\d\\d?[-./:]\\d\\d?[ T,]{1,3}\\d\\d?:\\d\\d:\\d\\d',
   '\\d\\d?[-./]\\d\\d?[-./](?:19|20)\\d\\d[ T,]{1,3}\\d\\d?:\\d\\d:\\d\\d',
+  // 20240501 143721
+  '(?:^|[^0-9])(?:19|20)\\d\\d[01]\\d[0-3]\\d[ T_][0-2]\\d[0-5]\\d[0-5]\\d(?:[^0-9]|$)',
 ].join('|'), 'i');
+
+/**
+ * Degrees and minutes. A temperature with a baking time ("180\u00b0 20'") looks the same, so
+ * seconds, N or S, or decimal minutes have to follow. Not E or W, and upper case only: those are
+ * words. Works on UTF-8 and Latin-1 bytes.
+ */
+const MINUTE = "(?:'|\\xe2\\x80[\\x98\\x99\\xb2]|\\xc2?\\xb4)";
+const SECOND = `(?:"|\\xe2\\x80[\\x9d\\xb3]|${MINUTE}${MINUTE})`;
+const DEGREES = '\\d{1,3}(?:\\xc2?[\\xb0\\xba]|\\xcb\\x9a| ?deg) ?\\d{1,2}';
+const DEGREE_TEXT = new RegExp([
+  // 52\u00b031'12.5" and 52\u00b031.2' N
+  `${DEGREES}(?:[.,]\\d{1,8})? ?${MINUTE} ?(?:\\d{1,2}(?:[.,]\\d{1,8})? ?${SECOND}|[NS](?:[^A-Za-z]|$))`,
+  // N 52\u00b031'
+  `(?:^|[^A-Za-z])[NS][: ]{0,2}${DEGREES}(?:[.,]\\d{1,8})? ?${MINUTE}`,
+  // 52\u00b031.20' and N52\u00b0 31.205
+  `${DEGREES}[.,]\\d{2,8} ?${MINUTE}`,
+  `(?:^|[^A-Za-z])[NS][: ]{0,2}${DEGREES}[.,]\\d{3,8}`,
+].join('|'));
+
+const isCameraText = (text: string) => CAMERA_TEXT.test(text) || DEGREE_TEXT.test(text);
 
 /** Remembers what a subtitle track says, to decide whether it is camera data. */
 class TextTrack {
@@ -291,13 +332,15 @@ class TextTrack {
 
   constructor(private readonly out: Uint8Array) {}
 
-  /** Look at one piece of text. */
+  /** Look at one subtitle. */
   readonly see = (from: number, end: number): void => {
     addPart(this.ranges, [from, end]);
-    for (let at = from; at < end && !this.isCameraData; at += 4000) {
+    // Most formats start with the length of the text, which must not be read as a letter.
+    const length = end - from >= 2 ? this.out[from] * 256 + this.out[from + 1] : Infinity;
+    for (let at = length <= end - from - 2 ? from + 2 : from; at < end && !this.isCameraData; at += 4000) {
       // Overlapping pieces; dropping zeros also covers UTF-16.
       const text = ascii(this.out, at, Math.min(4200, end - at)).replace(/\0/g, '');
-      this.isCameraData = CAMERA_TEXT.test(text);
+      this.isCameraData = isCameraText(text);
     }
   };
 
@@ -340,9 +383,11 @@ export function stripBmff(b: Uint8Array): Uint8Array {
     if (box.type === 'moov') {
       sawMovie = true;
       stripMovie(data, box, tracks, defaults);
+    } else if (box.type === 'mfra' && isList(out, box)) {
+      cleanContainer(out, box, '', tracks);
     } else if (FILLER.has(box.type)) {
       out.fill(0, box.body, box.end); // can hide leftovers of an edit
-    } else if (!TOP_KEEP.has(box.type) || (box.type === 'meta' && !imageMetas.includes(box))) {
+    } else if (!TOP_KEEP.has(box.type) || box.type === 'mfra' || (box.type === 'meta' && !imageMetas.includes(box))) {
       blank(out, box);
     }
   }
@@ -415,19 +460,29 @@ function cleanContainer(out: Uint8Array, parent: Box, kind: string, tracks: Map<
     } else if (box.type === 'hdlr') {
       blankHandlerName(out, box);
     } else if (box.type === 'dref') {
-      for (const ref of children(out, box, 8)) {
-        // "In this file", without the path on the computer it was made with.
-        if (ref.body + 4 > ref.end) throw damaged();
-        v.setUint32(ref.body, 1);
-        out.fill(0, ref.body + 4, ref.end);
-      }
+      cleanDataReferences(out, box);
     } else if (box.type === 'stsd') {
-      for (const entry of children(out, box, 8)) cleanSampleEntry(out, entry, kind);
+      const entries = children(out, box, 8);
+      eraseTail(out, entries, box.body + 8, box.end);
+      for (const entry of entries) cleanSampleEntry(out, entry, kind);
     } else if (box.type === 'tref' && !children(out, box).some((x) => keepsLink(out, x, tracks))) {
       blank(out, box); // an empty list is not allowed
+    } else if (OPTIONAL.has(box.type) && !isList(out, box)) {
+      blank(out, box);
     } else if (MOVIE_KEEP[box.type]) {
       cleanContainer(out, box, box.type === 'trak' ? trackKind(out, box) : kind, tracks);
     }
+  }
+}
+
+/** "In this file", without the path on the computer it was made with. */
+function cleanDataReferences(out: Uint8Array, dref: Box): void {
+  const refs = children(out, dref, 8);
+  eraseTail(out, refs, dref.body + 8, dref.end);
+  for (const ref of refs) {
+    if (ref.body + 4 > ref.end) throw damaged();
+    viewOf(out).setUint32(ref.body, 1);
+    out.fill(0, ref.body + 4, ref.end);
   }
 }
 
@@ -455,7 +510,7 @@ function keepChapters(out: Uint8Array, udta: Box): boolean {
   let parts: Box[];
   try { parts = children(out, udta); } catch { return false; } // not a list of boxes
   const list = parts.find((x) => x.type === 'chpl');
-  if (!list || list.end - list.body > 65536 || CAMERA_TEXT.test(ascii(out, list.body, list.end - list.body))) return false;
+  if (!list || list.end - list.body > 65536 || isCameraText(ascii(out, list.body, list.end - list.body))) return false;
   out.fill(0, parts[parts.length - 1].end, udta.end);
   for (const box of parts) if (box !== list) blank(out, box);
   return true;
@@ -485,6 +540,14 @@ function trackKind(b: Uint8Array, trak: Box): string {
 /** Start of the boxes inside a sample description entry; its fixed part depends on the version. */
 function entryChildren(b: Uint8Array, entry: Box, kind: string): Box[] {
   let at = entry.start + 86;
+  if (kind !== 'soun' && entry.start + 94 <= entry.end) {
+    // QuickTime videos with up to 256 colours can have their palette first.
+    const v = viewOf(b);
+    const colours = v.getUint16(entry.start + 92) + 1;
+    const after = entry.start + 94 + colours * 8;
+    const depth = v.getUint16(entry.start + 82) & 31;
+    if (v.getUint16(entry.start + 84) === 0 && depth <= 8 && colours <= 256 && after <= entry.end) at = after;
+  }
   if (kind === 'soun') {
     const version = entry.start + 18 <= entry.end ? viewOf(b).getUint16(entry.start + 16) : 0;
     at = entry.start + (version === 1 ? 52 : version === 2 ? 72 : 36);
@@ -497,7 +560,8 @@ function entryChildren(b: Uint8Array, entry: Box, kind: string): Box[] {
 function cleanSampleEntry(out: Uint8Array, entry: Box, kind: string): void {
   if (TEXT_TRACKS.has(kind)) return; // fonts and styles
   const parts = entryChildren(out, entry, kind);
-  if (parts.length) out.fill(0, parts[parts.length - 1].end, entry.end);
+  // Without boxes the rest may be settings of an old format, so it stays.
+  eraseTail(out, parts, entry.end, entry.end);
   for (const box of parts) {
     if (!CODEC_KEEP.has(box.type)) blank(out, box);
     else if (box.type === 'hvcC' || box.type === 'lhvC') scrubDecoderSettings(out, box);
@@ -584,6 +648,7 @@ function keepSamples(data: MediaData, stbl: Box, kind: string, formats: (NalForm
   const stsd = find('stsd');
   const sounds = fixed && kind === 'soun' && stsd ? children(b, stsd, 8).map((x) => soundLength(b, x, fixed)) : [];
 
+  const isText = TEXT_TRACKS.has(kind); // looked at one by one
   let sample = 0;
   let run = 0;
   for (let c = 0; c < chunks && sample < samples; c++) {
@@ -593,9 +658,9 @@ function keepSamples(data: MediaData, stbl: Box, kind: string, formats: (NalForm
     const nal = describedBy(formats, description) ?? null;
     const at = stco.body + 8 + c * wide;
     let offset = wide === 8 ? v.getUint32(at) * 0x100000000 + v.getUint32(at + 4) : v.getUint32(at);
-    if (fixed && !nal) {
+    if (fixed && !nal && !isText) {
       data.keep(offset, Math.max(fixed * count, describedBy(sounds, description)?.(count) ?? 0));
-    } else if (nal) {
+    } else if (nal || isText) {
       for (let i = 0; i < count; i++) {
         const size = fixed || sizeOf(sample + i);
         keepSample(data, offset, size, nal);
@@ -651,7 +716,9 @@ function stripFragment(
   const { out } = data;
   const v = viewOf(out);
   let previousEnd = moof.start;
-  for (const box of children(out, moof)) {
+  const fragments = children(out, moof);
+  eraseTail(out, fragments, moof.body, moof.end);
+  for (const box of fragments) {
     if (FILLER.has(box.type)) { out.fill(0, box.body, box.end); continue; }
     if (box.type === 'mfhd') continue;
     if (box.type !== 'traf') { blank(out, box); continue; }
@@ -690,7 +757,7 @@ function stripFragment(
           if (track) keepSample(data, at, size, nal);
           at += size;
         }
-      } else if (nal && defaultSize > 0) {
+      } else if ((nal || track?.text) && defaultSize > 0) {
         for (let i = 0; i < count; i++, at += defaultSize) keepSample(data, at, defaultSize, nal);
       } else {
         if (track) data.keep(at, count * defaultSize);
@@ -719,6 +786,7 @@ const PROPERTY_KEEP = new Set([
 ]);
 /** Portrait photos have several, one per depth map or mask; reading thousands would block the app. */
 const MAX_TEXT_ITEMS = 64;
+const XMP_TYPE = 'application/rdf+xml\0';
 /** Offset field, TIFF header, directory without entries. */
 const EMPTY_EXIF_ITEM = new Uint8Array([0, 0, 0, 0, 0x4d, 0x4d, 0, 0x2a, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0]);
 
@@ -746,9 +814,21 @@ function stripImageMeta(data: MediaData, meta: Box): () => void {
     if (FILLER.has(box.type)) out.fill(0, box.body, box.end);
     else if (!IMAGE_KEEP.has(box.type)) blank(out, box);
     else if (box.type === 'hdlr') blankHandlerName(out, box);
-    else if (box.type === 'iprp') {
-      for (const ipco of children(out, box).filter((x) => x.type === 'ipco')) {
-        for (const prop of children(out, ipco)) {
+    else if (box.type === 'dinf') {
+      const refs = children(out, box);
+      eraseTail(out, refs, box.body, box.end);
+      for (const ref of refs) ref.type === 'dref' ? cleanDataReferences(out, ref) : blank(out, ref);
+    } else if (box.type === 'iprp') {
+      const lists = children(out, box);
+      eraseTail(out, lists, box.body, box.end);
+      for (const ipco of lists) {
+        if (ipco.type !== 'ipco') {
+          if (ipco.type !== 'ipma') blank(out, ipco);
+          continue;
+        }
+        const props = children(out, ipco);
+        eraseTail(out, props, ipco.body, ipco.end);
+        for (const prop of props) {
           // Properties are referenced by position, so the box itself stays.
           if (!PROPERTY_KEEP.has(prop.type)) out.fill(0, prop.body, prop.end);
           else if (prop.type === 'hvcC' && prop.body + 22 <= prop.end) {
@@ -764,9 +844,15 @@ function stripImageMeta(data: MediaData, meta: Box): () => void {
   const iloc = parts.find((x) => x.type === 'iloc');
   if (!iinf || !iloc || iinf.body + 6 > iinf.end || iloc.body + 8 > iloc.end) throw bad();
   const types = new Map<number, string>();
-  for (const infe of children(out, iinf, out[iinf.body] === 0 ? 6 : 8)) {
-    const version = out[infe.body];
-    if (infe.type !== 'infe' || version < 2) continue; // older entries have no item type
+  const head = out[iinf.body] === 0 ? 6 : 8;
+  const entries = children(out, iinf, head);
+  eraseTail(out, entries, iinf.body + head, iinf.end);
+  for (const infe of entries) {
+    const version = out[infe.body] ?? 0;
+    if (infe.type !== 'infe' || version < 2) {
+      out.fill(0, infe.body + 8, infe.end); // older entries have no item type, only texts
+      continue;
+    }
     const wide = version >= 3 ? 4 : 2;
     const typeAt = infe.body + 4 + wide + 2;
     if (typeAt + 4 > infe.end) throw bad();
@@ -775,6 +861,9 @@ function stripImageMeta(data: MediaData, meta: Box): () => void {
     // Item name; it can be free text.
     let nameEnd = typeAt + 4;
     while (nameEnd < infe.end && out[nameEnd] !== 0) out[nameEnd++] = 0x20;
+    // What follows is free text too, except for the type that marks a block of display values.
+    if (type === 'mime' && ascii(out, nameEnd + 1, Math.min(XMP_TYPE.length, infe.end - nameEnd - 1)) === XMP_TYPE) nameEnd += XMP_TYPE.length;
+    out.fill(0, nameEnd + 1, infe.end);
   }
 
   const idat = parts.find((x) => x.type === 'idat');

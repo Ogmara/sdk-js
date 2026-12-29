@@ -164,6 +164,7 @@ export {
   MediaMetadataError,
   MEDIA_METADATA_ERROR_CODE,
 } from './mediaMetadata';
+export { maxUploadFileBytes } from './uploadLimit';
 export { solveChallenge, solveChallengeAsync, PowAbortedError } from './pow';
 export { derivePrivateChannelId } from './channelId';
 // Private-channel "verify before cover" (sdk-js 0.66.0, l2-node 0.142.0+):

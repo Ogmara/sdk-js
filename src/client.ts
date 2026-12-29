@@ -18,6 +18,7 @@
  */
 
 import { stripBlobMetadata } from './mediaMetadata';
+import { uploadTimeoutMs } from './uploadLimit';
 import { assertNodeBinding, type WalletSigner, type AuthHeaders, type NodeBinding } from './auth';
 import type { PowChallenge, PowResult } from './pow';
 import type { StateProof, StateProofQuery } from './stateProof';
@@ -1194,7 +1195,7 @@ export class OgmaraClient {
     const headers = await this.authHeaders('POST', '/api/v1/media/upload');
     const url = `${this.nodeUrl}/api/v1/media/upload`;
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), this.timeout);
+    const timeoutId = setTimeout(() => controller.abort(), uploadTimeoutMs(body.size, this.timeout));
 
     try {
       const resp = await this.fetchNode(url, {

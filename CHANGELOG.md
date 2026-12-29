@@ -5,6 +5,18 @@ All notable changes to the Ogmara JS/TS SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.80.0] - 2026-12-29
+
+### Added
+
+- `maxUploadFileBytes(health)`: the largest file the node takes, from its `health()` answer. The node's owner sets it
+  (`max_upload_bytes`, l2-node 0.166.0). For older nodes it is just under 10 MiB.
+
+### Fixed
+
+- `uploadMedia()` gives large files more time: `timeout` plus one second per 64 KiB, at most 15 minutes more. It gave up
+  after 30 seconds by default, whatever the size.
+
 ## [0.79.1] - 2026-12-29
 
 ### Security

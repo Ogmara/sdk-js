@@ -432,6 +432,11 @@ export interface Health {
    */
   media_uploads?: boolean;
   /**
+   * Largest file the node takes, in bytes, as its owner set it (l2-node 0.166.0).
+   * Older nodes omit it. Use `maxUploadFileBytes(health)`, which covers both.
+   */
+  max_upload_bytes?: number;
+  /**
    * This node's Ogmara `node_id` (anchorer identity). Used to bind auth
    * signatures to a specific node (audit 2026-06-07 host-binding). Older
    * nodes (pre-host-binding) omit it → `undefined`.

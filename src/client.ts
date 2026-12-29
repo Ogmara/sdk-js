@@ -1847,10 +1847,18 @@ export class OgmaraClient {
   }
 
   /**
-   * POST /api/v1/messages — request deletion of ALL of the calling wallet's
-   * content network-wide (account deletion / right-to-erasure, spec
-   * 08-compliance §3.5). Irreversible. The wallet's on-chain registration is
-   * untouched (blockchain is immutable) — this only purges L2 content.
+   * POST /api/v1/messages — ask all nodes to delete the wallet's account data
+   * (spec 08-compliance §3.5). **Irreversible**: ask the user first. Needs a
+   * wallet registered on-chain; that registration stays.
+   *
+   * Despite its name, this does NOT delete all content. Nodes delete the
+   * wallet's news posts, its synced settings and **the encrypted backup of its
+   * message keys**: without another copy of those keys, old encrypted messages
+   * can never be read again on a new device.
+   *
+   * Chat messages, direct messages, comments and reposts stay. Call
+   * {@link deleteMessageRequest} for each of them, before this. A node that
+   * misses the request keeps the data.
    */
   async deleteAllContentRequest(): Promise<void> {
     if (!this.signer) throw new Error('Signer required');

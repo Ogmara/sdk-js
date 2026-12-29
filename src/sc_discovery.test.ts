@@ -125,6 +125,10 @@ describe('discoverNodesViaSc', () => {
       '/ip6/64:ff9b::a00:1/tcp/41720',         // NAT64 → 10.0.0.1
       '/dns4/internal-host:22/tcp/41720',      // port injection
       '/ip4/1.2.3.4:22/tcp/41720',             // ip4 with embedded port
+      '/dns4/127.0.0.1/tcp/1', '/dns4/0x7f.1/tcp/1', '/dns4/2130706433/tcp/1', // addresses as names
+      '/ip4/0177.0.0.1/tcp/1',                 // octal 127
+      '/ip6/0:0:0:0:0:0:0:1/tcp/1', '/ip6/2001:0:1::1/tcp/1',
+      '/dns4/db/tcp/1', '/dns4/x.local./tcp/1', '/dns4/u@a.example/tcp/1',
     ];
     vi.stubGlobal('fetch', async (_url: string, opts: any) => {
       const body = JSON.parse(opts.body);

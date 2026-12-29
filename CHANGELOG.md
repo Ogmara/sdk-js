@@ -5,6 +5,49 @@ All notable changes to the Ogmara JS/TS SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.78.0] - 2026-12-29
+
+### Security
+
+- **A node can no longer obtain a login for another node.** Logins are signed for one node ID, and the SDK took that ID
+  from the node itself. A hostile node could name another node and use the login there as the user. REST client and
+  WebSocket now check the ID in the on-chain registry before signing and throw `NodeMismatchError` if it belongs to a
+  registered node with other host names. The WebSocket calls `onError` and tries again later, still without a login.
+  - Still possible: naming a node that is not registered, is paused, is registered without an address, or anchors with a
+    separate wallet. The registry does not reveal the IDs or hosts of those.
+  - Local and LAN addresses are not checked. If the Klever RPC can't be read and nothing is known against the
+    node from the last ten minutes, the login goes ahead and the check is repeated later.
+  - A client that signs now also contacts `node.mainnet.klever.org` or `node.testnet.klever.org`.
+  - **If you reach a registered node under a host name it did not publish,** set the new `expectedNodeId`.
+- A `node_id` or `network` that is not a plain word is refused: `["<id>"]` in the node's JSON passed comparisons and was
+  signed as `<id>`.
+- `pingNode()` and `discoverAndPingNodes()` treat a node that names another node's ID as unreachable. URLs that nodes list
+  for others are passed on in their normalised spelling.
+- A host caught with a foreign ID stays refused for 10 minutes, also when Klever can't be read or it names another ID.
+  Only an ID the registry lists for that host is accepted at once.
+- A Klever answer whose body never arrives now ends with the time limit. Empty answers are errors.
+- Addresses from the registry: names that are really IP addresses (`/dns4/127.0.0.1`, `0x7f.1`), IPv4 addresses with
+  leading zeros, more local IPv6 forms and names without a dot no longer become an `endpoint`.
+
+### Added
+
+- `expectedNodeId` in `ClientConfig` and `WsOptions`: sign only for this node, without asking the registry.
+- `OgmaraClient.checkedHealth()`: `health()` that rejects a node naming another node's ID. Use it to choose a node.
+- `OgmaraClient.getNodeBinding()`, `checkNodeIdentity()`, `nodeIdOf()`, `NodeMismatchError`.
+- `NodeInfo.peer_id` and `AnchorStatus.total_anchors`, which nodes already send.
+
+### Changed
+
+- `validateNodeUrl()` without `allowPrivateHosts` also refuses names without a dot and names ending in `.arpa`.
+- `getKnownNodes()` returns normalised URLs, and none for an invalid one.
+- The WebSocket asks `/health` again after every disconnect.
+- After a refused login (401) the client asks the node again who it is, at most every 10 seconds.
+
+### Fixed
+
+- `getKnownNodes()` listed a node twice when it was in both the node list and the presence records. Nodes that are only
+  connected no longer count as registered on-chain.
+
 ## [0.77.2] - 2026-12-27
 
 Documentation only, no code changes.

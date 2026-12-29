@@ -272,45 +272,42 @@ export function isPrivateIpv6(ip: string): boolean {
   return false;
 }
 
+/** Whether `name` is only valid in the local network. */
 export function isPrivateDnsName(name: string): boolean {
-  const s = String(name || '').toLowerCase();
-  if (!s) return true;
-  if (s === 'localhost' || s.endsWith('.localhost')) return true;
-  if (
-    s.endsWith('.local') || s.endsWith('.internal') ||
-    s.endsWith('.lan') || s.endsWith('.home')
-  ) return true;
-  return false;
+  const s = String(name || '').toLowerCase().replace(/\.$/, '');
+  // A name without a dot is a machine in the local network.
+  if (!s.includes('.')) return true;
+  return ['localhost', 'local', 'internal', 'lan', 'home', 'arpa'].includes(s.slice(s.lastIndexOf('.') + 1));
+}
+
+/** A plain dotted IPv4 address. No leading zeros: a URL reads `0177.0.0.1` as 127.0.0.1. */
+export const PLAIN_IPV4 = /^(?:0|[1-9]\d{0,2})(?:\.(?:0|[1-9]\d{0,2})){3}$/;
+
+/** A URL reads a name whose last part is a number as an IPv4 address (`0x7f.1`, `2130706433`). */
+export const NUMERIC_NAME = /(?:^|\.)(?:\d+|0x[0-9a-f]*)\.?$/i;
+
+/** `host` if a URL would lead to a public machine, else null. */
+function publicHost(host: string): string | null {
+  if (host.includes(':')) {
+    // Ordinary global addresses (2000::/3), without the ranges that carry an IPv4
+    // address inside (6to4 2002::/16, Teredo 2001:0::/32).
+    const ok = /^[23][0-9a-f]{3}:[0-9a-f:]+$/i.test(host) && !/^(?:2002:|2001:0{0,4}:)/.test(host);
+    return ok ? `[${host}]` : null;
+  }
+  // Nothing that could add a port, a path or a user name.
+  if (!/^[a-z0-9.-]+$/i.test(host)) return null;
+  if (PLAIN_IPV4.test(host)) {
+    return host.split('.').some((n) => Number(n) > 255) || isPrivateIpv4(host) ? null : host;
+  }
+  return NUMERIC_NAME.test(host) || isPrivateDnsName(host) ? null : host;
 }
 
 function extractHostFromMultiaddr(ma: string): string | null {
   if (!ma || typeof ma !== 'string') return null;
   const parts = ma.split('/');
-  for (let i = 0; i < parts.length - 1; i++) {
-    const proto = parts[i];
-    const val = parts[i + 1];
-    if (!val) continue;
-    if (proto === 'dns4' || proto === 'dns6' || proto === 'dns' || proto === 'dnsaddr') {
-      // Reject an embedded port/path/garbage in the name segment, e.g.
-      // `/dns4/internal-host:22/...` → `https://internal-host:22` would let
-      // an operator target an arbitrary internal port (audit W3). The host
-      // is then always served as `https://<host>` (implicit 443).
-      if (/[:/\\@]/.test(val)) return null;
-      if (isPrivateDnsName(val)) return null;
-      return val;
-    }
-    if (proto === 'ip4') {
-      // Must be a clean dotted-quad — no embedded port/garbage.
-      if (!/^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(val)) return null;
-      if (isPrivateIpv4(val)) return null;
-      return val;
-    }
-    if (proto === 'ip6') {
-      if (isPrivateIpv6(val)) return null;
-      return '[' + val + ']';
-    }
-  }
-  return null;
+  const at = parts.findIndex((p) => ['dns4', 'dns6', 'dns', 'dnsaddr', 'ip4', 'ip6'].includes(p));
+  const host = at < 0 ? undefined : parts[at + 1];
+  return host ? publicHost(host) : null;
 }
 
 function deriveApiEndpoint(multiaddrs: string[]): string | null {
@@ -363,24 +360,25 @@ export async function vmQuery(
   const body = { scAddress: sc, funcName, args };
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  let resp: Response;
+  let json: any;
   try {
-    resp = await fetch(url, {
+    const resp = await fetch(url, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
+    if (!resp.ok) throw new Error('vm/query HTTP ' + resp.status);
+    json = await resp.json(); // inside the time limit: a body can hang too
   } finally {
     clearTimeout(timer);
   }
-  if (!resp.ok) throw new Error('vm/query HTTP ' + resp.status);
-  const json: any = await resp.json();
   const topError = (json && json.error) || '';
   const inner = json && json.data && json.data.data;
   const returnCode = (inner && inner.returnCode) || 'Ok';
   const returnMessage = (inner && inner.returnMessage) || '';
   if (topError) throw new Error('vm/query: ' + topError);
+  if (!inner) throw new Error('vm/query: empty answer');
   if (returnCode !== 'Ok') {
     // SC-level require! failure (e.g. offset > total) — typed so callers can
     // map it to an empty page rather than a transport error.
@@ -391,6 +389,56 @@ export async function vmQuery(
 }
 
 // ── Public API ────────────────────────────────────────────────────────
+
+/**
+ * The keys of all registered nodes that are not paused. `complete` is false when there are more than
+ * `maxPages` pages.
+ */
+export async function listRegisteredKeys(
+  network: ScNetwork,
+  opts: ScDiscoveryOptions = {},
+): Promise<{ nodes: { key: Uint8Array; lastAnchorAt: number }[]; complete: boolean }> {
+  const net = SC_NETWORKS[network];
+  if (!net) throw new Error('unknown network: ' + network);
+  const { timeoutMs = 8000, pageLimit = 64, maxPages = 5 } = opts;
+  const nodes: { key: Uint8Array; lastAnchorAt: number }[] = [];
+  for (let page = 0; page < maxPages; page++) {
+    let items: Uint8Array[];
+    try {
+      items = await vmQuery(net.rpc, net.sc, 'getActiveNodes', [
+        u64MinimalHex(page * pageLimit),
+        u64MinimalHex(pageLimit),
+      ], timeoutMs);
+    } catch (e) {
+      if (e instanceof ScRequireError) return { nodes, complete: page > 0 }; // offset past the end
+      throw e;
+    }
+    if (items.length % 2 !== 0) {
+      throw new Error('getActiveNodes returned odd-length response');
+    }
+    for (let i = 0; i + 1 < items.length; i += 2) {
+      if (items[i].length !== 32) continue; // protocol mismatch — skip
+      nodes.push({ key: items[i], lastAnchorAt: decodeU64Be(items[i + 1]) });
+    }
+    // A short page is the last one. Counted in RAW pairs: a skipped entry must
+    // not make a full page look short and drop the pages after it (audit).
+    if (items.length / 2 < pageLimit) return { nodes, complete: true };
+  }
+  return { nodes, complete: false };
+}
+
+/**
+ * The multiaddrs a registered node published. Bounded against a hostile RPC (the
+ * SC itself caps at 8): oversized entries are dropped, not truncated (audit W2).
+ */
+export async function readNodeMultiaddrs(network: ScNetwork, keyHex: string, timeoutMs: number): Promise<string[]> {
+  const net = SC_NETWORKS[network];
+  const items = await vmQuery(net.rpc, net.sc, 'getNodeMetadata', [keyHex], timeoutMs);
+  return items
+    .slice(0, MAX_METADATA_ENTRIES)
+    .map((b) => bytesToUtf8(b))
+    .filter((s) => s.length <= MAX_MULTIADDR_LEN);
+}
 
 /**
  * Discover registered Ogmara nodes for a network directly from the on-chain
@@ -406,50 +454,16 @@ export async function discoverNodesViaSc(
   network: ScNetwork,
   opts: ScDiscoveryOptions = {},
 ): Promise<ScDiscoveredNode[]> {
-  const net = SC_NETWORKS[network];
-  if (!net) throw new Error('unknown network: ' + network);
-
   const timeoutMs = opts.timeoutMs ?? 8000;
-  const pageLimit = opts.pageLimit ?? 64;
-  const maxPages = opts.maxPages ?? 5;
   const metadataConcurrency = opts.metadataConcurrency ?? 4;
-
-  // Page getActiveNodes until a short page or the page cap.
-  const nodes: ScDiscoveredNode[] = [];
-  for (let pageIdx = 0; pageIdx < maxPages; pageIdx++) {
-    const offset = pageIdx * pageLimit;
-    let items: Uint8Array[];
-    try {
-      items = await vmQuery(net.rpc, net.sc, 'getActiveNodes', [
-        u64MinimalHex(offset),
-        u64MinimalHex(pageLimit),
-      ], timeoutMs);
-    } catch (e) {
-      if (e instanceof ScRequireError) break; // offset past end → done
-      throw e;
-    }
-    if (items.length % 2 !== 0) {
-      throw new Error('getActiveNodes returned odd-length response');
-    }
-    for (let i = 0; i + 1 < items.length; i += 2) {
-      const addr = items[i];
-      const ts = items[i + 1];
-      if (addr.length !== 32) continue; // protocol mismatch — skip
-      nodes.push({
-        walletHex: bytesToHex(addr),
-        walletAddress: bech32EncodeKlv(addr),
-        lastAnchorAt: decodeU64Be(ts),
-        multiaddrs: [],
-        endpoint: null,
-        peerId: null,
-      });
-    }
-    // Terminate on a short page based on RAW pairs the SC returned, NOT
-    // accepted entries — otherwise a single skipped (non-32-byte) entry in
-    // a full page would look "short" and silently drop later pages (audit).
-    const rawPairs = Math.floor(items.length / 2);
-    if (rawPairs < pageLimit) break;
-  }
+  const nodes = (await listRegisteredKeys(network, opts)).nodes.map(({ key, lastAnchorAt }): ScDiscoveredNode => ({
+    walletHex: bytesToHex(key),
+    walletAddress: bech32EncodeKlv(key),
+    lastAnchorAt,
+    multiaddrs: [],
+    endpoint: null,
+    peerId: null,
+  }));
 
   // Enrich with metadata (multiaddrs + derived endpoint), bounded concurrency.
   let nextIdx = 0;
@@ -458,23 +472,9 @@ export async function discoverNodesViaSc(
       const idx = nextIdx++;
       if (idx >= nodes.length) return;
       const n = nodes[idx];
-      let items: Uint8Array[] = [];
-      try {
-        items = await vmQuery(net.rpc, net.sc, 'getNodeMetadata', [n.walletHex], timeoutMs);
-      } catch {
-        items = [];
-      }
-      // Defense-in-depth against a hostile/compromised third-party RPC (the
-      // SC itself caps at 8): bound entry count and per-multiaddr length
-      // before decoding, mirroring l2-node sc_views MAX_RETURNED_ENTRIES
-      // (audit W2). Oversized entries are dropped, not truncated.
-      const addrs = items
-        .slice(0, MAX_METADATA_ENTRIES)
-        .map((b) => bytesToUtf8(b))
-        .filter((s) => s.length <= MAX_MULTIADDR_LEN);
-      n.multiaddrs = addrs;
-      n.endpoint = deriveApiEndpoint(addrs);
-      n.peerId = derivePeerId(addrs);
+      n.multiaddrs = await readNodeMultiaddrs(network, n.walletHex, timeoutMs).catch(() => []);
+      n.endpoint = deriveApiEndpoint(n.multiaddrs);
+      n.peerId = derivePeerId(n.multiaddrs);
     }
   }
   const width = Math.min(metadataConcurrency, nodes.length);

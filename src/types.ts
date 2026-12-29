@@ -474,6 +474,8 @@ export interface AnchorStatus {
   level: 'active' | 'verified' | 'none';
   last_anchor_age_seconds?: number;
   anchoring_since?: number;
+  /** Number of anchors of this node. */
+  total_anchors?: number;
 }
 
 /** Self anchor status reported by a node in /network/stats. */
@@ -652,6 +654,8 @@ export interface UploadResult {
 /** Network node info for failover. */
 export interface NodeInfo {
   node_id: string;
+  /** libp2p PeerId; missing for a node that is not connected right now. */
+  peer_id?: string;
   api_endpoint?: string;
   channels?: number[];
   user_count?: number;
@@ -788,6 +792,12 @@ export interface ClientConfig {
    * take its network from a node.
    */
   expectedNetwork?: string;
+  /**
+   * Sign only for the node with this ID (sdk-js 0.78.0). Replaces the check
+   * against the on-chain registry. Needed for a registered node reached under a
+   * host name it did not publish.
+   */
+  expectedNodeId?: string;
 }
 
 /**

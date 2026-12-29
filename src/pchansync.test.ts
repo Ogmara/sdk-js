@@ -86,16 +86,13 @@ describe('WalletSigner pchansync headers', () => {
     expect(await kleverVerify(h['x-ogmara-pchansync-auth']!, direct, device.publicKeyHex)).toBe(false);
   });
 
-  it('sends no claim when the binding has no node identity', async () => {
+  it('signs nothing when the binding has no node identity', async () => {
     const signer = await WalletSigner.generate();
     for (const b of [
       { network: 'testnet', nodeId: '' },
       { network: '', nodeId: 'node-abc' },
     ]) {
-      const h = await signer.signRequest('GET', '/api/v1/health', b);
-      expect(h['x-ogmara-pchansync-auth']).toBeUndefined();
-      expect(h['x-ogmara-pchansync-auth-timestamp']).toBeUndefined();
-      expect(h['x-ogmara-auth']).toBeTruthy();
+      await expect(signer.signRequest('GET', '/api/v1/health', b)).rejects.toThrow('malformed');
     }
   });
 

@@ -34,6 +34,9 @@ for (const ch of channels) console.log(ch.channel_id, ch.slug);
 const { messages } = await client.getChannelMessages(1, { limit: 20 });
 ```
 
+Before it signs a login, the client checks in the on-chain registry that the node is the one it claims to be. If you
+reach a registered node under a host name its operator did not publish, set `expectedNodeId` to its ID.
+
 To write, attach a wallet:
 
 ```ts

@@ -932,6 +932,7 @@ describe('OgmaraClient.getMemberProofs', () => {
     const { OgmaraClient } = await import('./client');
     const calls: any[] = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (String(url).includes('klever.org')) return new Response('', { status: 503 });
       if (String(url).endsWith('/api/v1/health')) {
         return new Response(JSON.stringify({ node_id: 'n1', network: NET }), { status: 200 });
       }
@@ -986,6 +987,7 @@ describe('OgmaraClient.getMemberProofs', () => {
     const client = new OgmaraClient({ nodeUrl: 'http://node.test' });
     const posted: string[] = [];
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (String(url).includes('klever.org')) return new Response('', { status: 503 });
       if (String(url).endsWith('/api/v1/health')) {
         client.withSigner(b); // account switch while the binding is being fetched
         return new Response(JSON.stringify({ node_id: 'n1', network: NET }), { status: 200 });

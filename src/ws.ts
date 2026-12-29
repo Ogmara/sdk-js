@@ -6,7 +6,8 @@
  * - /api/v1/ws/public — no auth (read-only)
  */
 
-import type { WalletSigner, NodeBinding } from './auth';
+import type { WalletSigner } from './auth';
+import { NetworkMismatchError, NodeBindingSource, NodeMismatchError } from './nodeIdentity';
 import type { WsEvent } from './types';
 
 /**
@@ -59,14 +60,6 @@ export function resolveWsUrl(nodeUrl: string, wsPath: string): string {
   return wsUrl;
 }
 
-/** The node reports a different network than the configured `expectedNetwork`. */
-export class NetworkMismatchError extends Error {
-  constructor(public readonly nodeNetwork: string, public readonly expectedNetwork: string) {
-    super(`node network "${nodeNetwork}" does not match the configured "${expectedNetwork}"`);
-    this.name = 'NetworkMismatchError';
-  }
-}
-
 /** Options for creating a WebSocket subscription. */
 export interface WsOptions {
   /** Node URL (HTTP). Converted to ws:// or wss:// automatically. */
@@ -82,7 +75,8 @@ export interface WsOptions {
   /**
    * Callback for fatal connection errors that prevent connecting at all, e.g.
    * refusing cleartext ws:// to a remote host (audit 2026-06-07, W2). When this
-   * fires the subscription is permanently closed (no reconnect).
+   * fires the subscription is permanently closed (no reconnect), except for a
+   * `NodeMismatchError`: that one is tried again, nothing is signed meanwhile.
    */
   onError?: (error: Error) => void;
   /** Wallet signer for authenticated WS (omit for public WS). */
@@ -93,6 +87,8 @@ export interface WsOptions {
    * anything is signed for it: the subscription closes and `onError` fires.
    */
   expectedNetwork?: string;
+  /** As `ClientConfig.expectedNodeId`. */
+  expectedNodeId?: string;
   /** Auto-reconnect on disconnect (default: true). */
   autoReconnect?: boolean;
   /** Initial reconnect delay in ms (default: 1000). */
@@ -123,11 +119,27 @@ export class WsSubscription {
    * reconnect storm that hammers the node (audit 2026-06-07 follow-up).
    */
   private stableTimer: ReturnType<typeof setTimeout> | null = null;
-  /** Cached node identity the WS auth signature binds to (host-binding). */
-  private nodeBinding?: NodeBinding;
+  /** Repeats the check of the node when it could not be done at the login. */
+  private identityTimer: ReturnType<typeof setInterval> | null = null;
+  /** The node the WS auth signature is meant for (host-binding). */
+  private readonly nodeBinding: NodeBindingSource;
 
   constructor(options: WsOptions) {
     this.options = options;
+    // The node URL may be ws(s)://, /health is http(s)://.
+    const nodeUrl = options.nodeUrl.replace(/^ws/, 'http').replace(/\/$/, '');
+    this.nodeBinding = new NodeBindingSource({
+      nodeUrl,
+      expectedNetwork: options.expectedNetwork,
+      expectedNodeId: options.expectedNodeId,
+      health: async () => {
+        const resp = await fetch(`${nodeUrl}/api/v1/health`);
+        if (!resp.ok) throw new Error(`health fetch failed: ${resp.status}`);
+        return resp.json() as Promise<{ node_id?: string; network?: string }>;
+      },
+      // The reconnect is refused and reports it.
+      onRefused: () => this.ws?.close(),
+    });
     // connect() handles its own errors internally; void the promise.
     void this.connect();
   }
@@ -161,6 +173,7 @@ export class WsSubscription {
    * socket can't fire after we've moved on (audit 2026-06-07, W1).
    */
   private teardownSocket(): void {
+    this.stopIdentityTimer();
     if (this.stableTimer) {
       clearTimeout(this.stableTimer);
       this.stableTimer = null;
@@ -179,28 +192,9 @@ export class WsSubscription {
     }
   }
 
-  /**
-   * Resolve (and cache) the node identity the auth signature binds to,
-   * from `GET /api/v1/health`. The WS URL is ws(s):// so we derive the
-   * http(s):// origin to fetch health.
-   */
-  private async getNodeBinding(): Promise<NodeBinding> {
-    if (this.nodeBinding) return this.nodeBinding;
-    const httpBase = this.options.nodeUrl
-      .replace(/^ws:/, 'http:')
-      .replace(/^wss:/, 'https:')
-      .replace(/\/$/, '');
-    const resp = await fetch(`${httpBase}/api/v1/health`);
-    if (!resp.ok) throw new Error(`health fetch failed: ${resp.status}`);
-    const health = await resp.json() as { node_id?: string; network?: string };
-    if (!health.node_id || !health.network) {
-      throw new Error('node /health did not return node_id/network — node too old for host-bound auth');
-    }
-    if (this.options.expectedNetwork !== undefined && health.network !== this.options.expectedNetwork) {
-      throw new NetworkMismatchError(health.network, this.options.expectedNetwork);
-    }
-    this.nodeBinding = { network: health.network, nodeId: health.node_id };
-    return this.nodeBinding;
+  private stopIdentityTimer(): void {
+    if (this.identityTimer) clearInterval(this.identityTimer);
+    this.identityTimer = null;
   }
 
   private async connect(): Promise<void> {
@@ -247,7 +241,7 @@ export class WsSubscription {
         // sitting open and silently unauthenticated.
         if (this.options.signer) {
           try {
-            const binding = await this.getNodeBinding();
+            const binding = await this.nodeBinding.get();
             const headers = await this.options.signer.signRequest('GET', '/api/v1/ws', binding);
             // The socket may have been replaced while awaiting the binding/sign.
             if (this.ws !== ws) return;
@@ -274,7 +268,14 @@ export class WsSubscription {
                   }
                 : {}),
             });
+            this.stopIdentityTimer();
+            // Asks nobody unless the check is due again.
+            this.identityTimer = setInterval(() => void this.nodeBinding.get().catch(() => {}), 61_000);
           } catch (err) {
+            if (this.closed) {
+              ws.close(); // may be a newer socket than the one that was closed
+              return;
+            }
             // Surface WHY auth failed instead of silently looping (this was the
             // blind spot behind the reconnect storm). The backoff is NOT reset
             // here, so repeated failures back off instead of hammering the node.
@@ -286,6 +287,8 @@ export class WsSubscription {
               this.options.onError?.(err);
               return;
             }
+            // Not final: the operator may be publishing a new address right now.
+            if (err instanceof NodeMismatchError) this.options.onError?.(err);
             console.warn('[ogmara-ws] WS auth failed; will reconnect with backoff:', err);
             ws.close(); // triggers onclose → scheduleReconnect
             return;
@@ -335,6 +338,9 @@ export class WsSubscription {
         if (this.ws !== ws) return;
         this.connecting = false;
         this.ws = null;
+        this.stopIdentityTimer();
+        // Another node may answer there after the reconnect.
+        this.nodeBinding.forget();
         this.options.onStateChange?.(false);
         this.scheduleReconnect();
       };

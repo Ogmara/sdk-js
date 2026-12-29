@@ -53,6 +53,21 @@ export interface NodeBinding {
   nodeId: string;
 }
 
+/**
+ * Both values come from a node's JSON, so their type is not certain. An array
+ * `["<id>"]` would be no known ID in a comparison but turn into that ID in the
+ * signed text, and a ':' would add fields to it.
+ *
+ * @throws if one is not a plain word
+ */
+export function assertNodeBinding(binding: { network?: unknown; nodeId?: unknown }): asserts binding is NodeBinding {
+  for (const value of [binding.nodeId, binding.network]) {
+    if (typeof value !== 'string' || !/^[A-Za-z0-9_-]{1,64}$/.test(value)) {
+      throw new Error('the node reports a malformed node_id or network');
+    }
+  }
+}
+
 /** Generate a random single-use nonce as a lowercase hex string. */
 export function randomNonceHex(byteLen = 16): string {
   const buf = new Uint8Array(byteLen);
@@ -192,6 +207,7 @@ export class WalletSigner {
    * header is neither portable to another node nor replayable to this one.
    */
   async signRequest(method: string, path: string, binding: NodeBinding): Promise<AuthHeaders> {
+    assertNodeBinding(binding);
     const timestamp = Date.now();
     // Sign path without query string — server verifies req.uri().path() only
     const pathOnly = path.split('?')[0];

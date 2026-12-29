@@ -617,7 +617,8 @@ describe('package exports and v1 vault 404', () => {
 
 describe('WebSocket expectedNetwork', () => {
   it('refuses a node reporting another network: closes for good and reports it, signs nothing', async () => {
-    const { subscribe, NetworkMismatchError } = await import('./ws');
+    const { subscribe } = await import('./ws');
+    const { NetworkMismatchError } = await import('./nodeIdentity');
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => ({ ok: true, status: 200, json: async () => ({ node_id: 'n1', network: 'testnet' }) }) as unknown as Response),

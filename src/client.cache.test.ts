@@ -33,6 +33,7 @@ describe('OgmaraClient — every fetch() call disables the HTTP cache', () => {
   beforeEach(() => {
     calls = [];
     vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      if (_url.includes('klever.org')) return new Response('', { status: 503 }); // node ID check
       calls.push(init ?? {});
       const url = String(_url);
       if (url.endsWith('/api/v1/health')) {

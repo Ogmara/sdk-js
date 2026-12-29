@@ -261,7 +261,9 @@ export { parseCommand } from './commands';
 export type { ParsedCommand, CommandMessage } from './commands';
 export { validateBotDescriptor, validateButtons } from './envelope';
 export type { PowChallenge, PowSolution, PowResult, PowSolveOptions } from './pow';
-export { WsSubscription, subscribe, NetworkMismatchError } from './ws';
+export { WsSubscription, subscribe } from './ws';
+export { NetworkMismatchError, NodeMismatchError, checkNodeIdentity, nodeIdOf } from './nodeIdentity';
+export type { NodeIdentityCheck, NodeIdentityStatus } from './nodeIdentity';
 export type { WsOptions } from './ws';
 export {
   buildEnvelope, buildChatMessage, buildNewsPost, buildNewsComment, buildProfileUpdate,

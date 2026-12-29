@@ -6,6 +6,8 @@
 
 import { nodeFetch } from './nodeFetch';
 import type { AnchorStatus, Channel } from './types';
+import { assertNodeBinding } from './auth';
+import { checkNodeIdentity } from './nodeIdentity';
 import { isPrivateIpv4, isPrivateIpv6, isPrivateDnsName } from './sc_discovery';
 
 /**
@@ -306,7 +308,10 @@ export function validateNodeUrl(
  *  from web servers that return 200 on any path.
  *
  *  Pass `{ allowPrivateHosts: true }` to permit LAN / loopback URLs
- *  (desktop and mobile clients should do this; web should not). */
+ *  (desktop and mobile clients should do this; web should not).
+ *
+ *  A node that names the ID of another one counts as unreachable, so that no app
+ *  chooses it (`checkNodeIdentity`; not part of the measured time). */
 export async function pingNode(
   nodeUrl: string,
   timeout = 5000,
@@ -326,7 +331,13 @@ export async function pingNode(
     // Validate this is actually an L2 node, not a random web server
     const body = await resp.json();
     if (!body || typeof body.version !== 'string') return Infinity;
-    return last + (Date.now() - answered);
+    const ping = last + (Date.now() - answered);
+    if (body.node_id !== undefined) {
+      assertNodeBinding({ nodeId: body.node_id, network: body.network });
+      const { status } = await checkNodeIdentity(validated, body.node_id, body.network, 1_500);
+      if (status === 'mismatch') return Infinity;
+    }
+    return ping;
   } catch {
     return Infinity;
   } finally {
@@ -373,13 +384,15 @@ export async function discoverAndPingNodes(
       const data = await resp.json();
       const nodes: { api_endpoint?: string; node_id?: string; anchor_status?: AnchorStatus }[] = data.nodes ?? [];
       // Ping discovered nodes in parallel (max 10)
+      // The validated spelling, not the peer's own: `https://a%2Eb` must not get further.
       const candidates = nodes
-        .filter((n) => n.api_endpoint && n.api_endpoint !== primaryUrl && validateNodeUrl(n.api_endpoint, options))
+        .map((n) => ({ ...n, url: n.api_endpoint ? validateNodeUrl(n.api_endpoint, options) : null }))
+        .filter((n): n is typeof n & { url: string } => !!n.url && n.url !== primaryUrl && n.api_endpoint !== primaryUrl)
         .slice(0, 10);
       const pings = await Promise.all(
         candidates.map(async (n) => {
-          const p = await pingNode(n.api_endpoint!, undefined, options);
-          return { url: n.api_endpoint!, ping: p, nodeId: n.node_id, anchorStatus: n.anchor_status };
+          const p = await pingNode(n.url, undefined, options);
+          return { url: n.url, ping: p, nodeId: n.node_id, anchorStatus: n.anchor_status };
         }),
       );
       results.push(...pings);

@@ -173,6 +173,7 @@ describe('OgmaraClient: proof of work belongs to one account', () => {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (String(url).endsWith('/health')) return json(200, { status: 'ok', version: '0', peers: 0, node_id: 'n', network: 'testnet' });
       if (String(url).endsWith('/pow/verify')) return json(200, { ok: true });
+      if (String(url).includes('klever.org')) return json(503, {}); // node ID check
       posts++;
       return answer();
     }));

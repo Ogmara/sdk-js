@@ -17,15 +17,15 @@
  * ```
  */
 
-import type { WalletSigner, AuthHeaders, NodeBinding } from './auth';
+import { assertNodeBinding, type WalletSigner, type AuthHeaders, type NodeBinding } from './auth';
 import type { PowChallenge, PowResult } from './pow';
 import type { StateProof, StateProofQuery } from './stateProof';
 import { stateRecordKey } from './stateProof';
 import { solveChallengeAsync } from './pow';
 import { addressToPubkey } from './encryption';
-import { normalizeHashtag } from './utils';
+import { normalizeHashtag, validateNodeUrl } from './utils';
 import { nodeFetch } from './nodeFetch';
-import { NetworkMismatchError } from './ws';
+import { NodeBindingSource, NodeMismatchError, checkNodeIdentity } from './nodeIdentity';
 import { normalizeMsgId } from './permalink';
 import { derivePrivateChannelId } from './channelId';
 import {
@@ -284,18 +284,12 @@ const POW_AGAIN = 'API error (429): the node keeps asking for proof of work';
 export class OgmaraClient {
   private nodeUrl: string;
   private timeout: number;
-  private expectedNetwork?: string;
   private signer?: WalletSigner;
   private knownNodes: string[] = [];
 
-  /**
-   * Cached node identity (network + node_id) the auth signatures bind to
-   * (audit 2026-06-07 host-binding). Fetched lazily from `/api/v1/health`
-   * the first time an authenticated request is signed, then reused.
-   */
-  private nodeBinding?: NodeBinding;
-  /** The running request for it: the first loads of an app sign many requests at once. */
-  private nodeBindingInflight?: Promise<NodeBinding>;
+  /** The node auth signatures are meant for (audit 2026-06-07 host-binding). */
+  private readonly nodeBinding: NodeBindingSource;
+  private readonly expectedNodeId?: string;
 
   /** Addresses this node has accepted a proof of work for through this client. */
   private readonly powDone = new Set<string>();
@@ -327,7 +321,13 @@ export class OgmaraClient {
   constructor(config: ClientConfig) {
     this.nodeUrl = config.nodeUrl.replace(/\/$/, ''); // strip trailing slash
     this.timeout = config.timeout ?? 30000;
-    this.expectedNetwork = config.expectedNetwork;
+    this.expectedNodeId = config.expectedNodeId;
+    this.nodeBinding = new NodeBindingSource({
+      nodeUrl: this.nodeUrl,
+      expectedNetwork: config.expectedNetwork,
+      expectedNodeId: config.expectedNodeId,
+      health: () => this.getAbsolute<Health>(`${this.nodeUrl}/api/v1/health`),
+    });
   }
 
   /** Set the wallet signer for authenticated endpoints. */
@@ -358,6 +358,27 @@ export class OgmaraClient {
   /** GET /api/v1/health */
   async health(): Promise<Health> {
     return this.get('/api/v1/health');
+  }
+
+  /**
+   * {@link health}, and an error if the node may not be used: it names the ID of
+   * another node. For choosing a node; nothing is signed for such a node anyway.
+   * A slow or missing registry delays it by 1.5 s at most. Then only what was known
+   * against the node in the last ten minutes counts.
+   *
+   * @throws NodeMismatchError
+   */
+  async checkedHealth(): Promise<Health> {
+    const health = await this.getAbsolute<Health>(`${this.nodeUrl}/api/v1/health`);
+    const { node_id: id, network } = health;
+    if (id !== undefined || network !== undefined) assertNodeBinding({ nodeId: id, network });
+    if (this.expectedNodeId !== undefined) {
+      if (id !== this.expectedNodeId) throw new NodeMismatchError(this.nodeUrl, id ?? '', this.expectedNodeId);
+    } else if (id && network) {
+      const { status, hosts } = await checkNodeIdentity(this.nodeUrl, id, network, 1_500);
+      if (status === 'mismatch') throw new NodeMismatchError(this.nodeUrl, id, hosts);
+    }
+    return health;
   }
 
   /**
@@ -669,6 +690,8 @@ export class OgmaraClient {
     }));
 
     const merged = new Map<string, KnownNode>();
+    // Other nodes chose these: one spelling, so that a URL is what it looks like.
+    const cleanUrl = (url?: string | null) => (url ? validateNodeUrl(url, { allowPrivateHosts: true }) : null);
 
     // Seed with SC view first — SC is the trust root, so its URL wins
     // on conflict (matches the website's spec 9 §3.2.2 merge rule).
@@ -678,13 +701,18 @@ export class OgmaraClient {
         n.anchor_status?.level === 'active' ||
         n.anchor_status?.level === 'verified';
       const age = n.anchor_status?.last_anchor_age_seconds;
-      merged.set(n.node_id, {
-        peer_id: n.node_id,
-        url: n.api_endpoint ?? null,
-        attestation: 'on-chain',
+      // Presence records are keyed by PeerId, never by node ID.
+      const key = n.peer_id || n.node_id;
+      // `/network/nodes` also lists peers that are merely connected. Only an
+      // anchor proves a registration here.
+      const registered = anchoring || (n.anchor_status?.total_anchors ?? 0) > 0;
+      merged.set(key, {
+        peer_id: key,
+        url: cleanUrl(n.api_endpoint),
+        attestation: registered ? 'on-chain' : 'gossip',
         anchoring,
         anchor_age_seconds: typeof age === 'number' ? age : undefined,
-        reachable_probe_at: probeCache?.[n.node_id],
+        reachable_probe_at: probeCache?.[key],
         trust_score: 0, // computed below
       });
     }
@@ -694,16 +722,16 @@ export class OgmaraClient {
       if (!rec.peer_id) continue;
       const existing = merged.get(rec.peer_id);
       if (existing) {
-        existing.attestation = 'both';
+        if (rec.verified_on_chain || existing.attestation === 'on-chain') existing.attestation = 'both';
         existing.presence_timestamp_ms = rec.timestamp * 1000;
         // SC URL wins on conflict, but if SC had no URL, fall back to
         // the presence URL so callers see something.
-        if (!existing.url && rec.public_url) existing.url = rec.public_url;
+        existing.url ??= cleanUrl(rec.public_url);
       } else {
         merged.set(rec.peer_id, {
           peer_id: rec.peer_id,
-          url: rec.public_url,
-          attestation: 'gossip',
+          url: cleanUrl(rec.public_url),
+          attestation: rec.verified_on_chain ? 'both' : 'gossip',
           anchoring: rec.anchored,
           anchor_age_seconds:
             rec.last_anchor_at != null
@@ -1160,7 +1188,7 @@ export class OgmaraClient {
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      const resp = await nodeFetch(url, {
+      const resp = await this.fetchNode(url, {
         method: 'POST',
         headers: { ...headers }, // no content-type — FormData sets it with boundary
         body: formData,
@@ -1378,7 +1406,7 @@ export class OgmaraClient {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
     try {
-      const resp = await nodeFetch(url, {
+      const resp = await this.fetchNode(url, {
         method: 'POST',
         headers: { ...headers },
         signal: controller.signal,
@@ -1401,7 +1429,7 @@ export class OgmaraClient {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
     try {
-      const resp = await nodeFetch(url, {
+      const resp = await this.fetchNode(url, {
         method: 'DELETE',
         headers: { ...headers },
         signal: controller.signal,
@@ -1959,7 +1987,7 @@ export class OgmaraClient {
     let resp: Response;
     try {
       try {
-        resp = await nodeFetch(`${this.nodeUrl}${path}`, {
+        resp = await this.fetchNode(`${this.nodeUrl}${path}`, {
           method: 'POST',
           headers: { ...headers, 'content-type': 'application/json' },
           body: JSON.stringify({ addresses }),
@@ -2060,7 +2088,7 @@ export class OgmaraClient {
     try {
       let resp: Response;
       try {
-        resp = await nodeFetch(`${this.nodeUrl}${path}`, {
+        resp = await this.fetchNode(`${this.nodeUrl}${path}`, {
           method: 'POST',
           headers: { ...headers, 'content-type': 'application/octet-stream' },
           body: envelopeBytes.buffer.slice(envelopeBytes.byteOffset, envelopeBytes.byteOffset + envelopeBytes.byteLength) as ArrayBuffer,
@@ -2200,32 +2228,24 @@ export class OgmaraClient {
     return (await this.getNodeBinding()).network;
   }
 
-  // --- Internal helpers ---
-
   /**
-   * Resolve (and cache) the node identity that auth signatures bind to.
-   * Fetched unauthenticated from `/api/v1/health` — it must NOT route
-   * through the auth path, which itself depends on this binding.
+   * The network and node auth signatures are meant for, from `/health` and
+   * checked against the on-chain registry (`checkNodeIdentity`).
+   *
+   * @throws NetworkMismatchError / NodeMismatchError for a node nothing may be
+   *   signed for.
    */
-  private async getNodeBinding(): Promise<NodeBinding> {
-    if (this.nodeBinding) return this.nodeBinding;
-    this.nodeBindingInflight ??= this.fetchNodeBinding()
-      .finally(() => { this.nodeBindingInflight = undefined; });
-    return this.nodeBindingInflight;
+  async getNodeBinding(): Promise<NodeBinding> {
+    return this.nodeBinding.get();
   }
 
-  private async fetchNodeBinding(): Promise<NodeBinding> {
-    const health = await this.getAbsolute<Health>(`${this.nodeUrl}/api/v1/health`);
-    if (!health.node_id || !health.network) {
-      throw new Error(
-        'node /health did not return node_id/network — node too old for host-bound auth',
-      );
-    }
-    if (this.expectedNetwork !== undefined && health.network !== this.expectedNetwork) {
-      throw new NetworkMismatchError(health.network, this.expectedNetwork);
-    }
-    this.nodeBinding = { network: health.network, nodeId: health.node_id };
-    return this.nodeBinding;
+  // --- Internal helpers ---
+
+  /** `nodeFetch`, and after a refused login the node is asked again who it is. */
+  private async fetchNode(url: string, init?: RequestInit): Promise<Response> {
+    const resp = await nodeFetch(url, init);
+    if (resp.status === 401) this.nodeBinding.loginRefused();
+    return resp;
   }
 
   /**
@@ -2263,7 +2283,7 @@ export class OgmaraClient {
       // server, not the local HTTP cache, is the only thing allowed to
       // decide what a given signed identity can see. See project memory:
       // cross-account leak, 2026-09-05 (HTTP-cache root cause).
-      const resp = await nodeFetch(url, { headers: { ...headers }, signal: controller.signal, cache: 'no-store' });
+      const resp = await this.fetchNode(url, { headers: { ...headers }, signal: controller.signal, cache: 'no-store' });
 
       // Handle PoW challenge: auto-solve and retry once
       if (resp.status === 429) {
@@ -2300,6 +2320,8 @@ export class OgmaraClient {
           // A busy node is no reason to ask unsigned: the answer would silently lack
           // what only this wallet may see (private channels in the list).
           if (e instanceof Error && e.message.startsWith('API error (429)')) throw e;
+          // Not the node it claims to be: its answers are not to be trusted either.
+          if (e instanceof NodeMismatchError) throw e;
           headers = {};
         }
       }
@@ -2310,7 +2332,7 @@ export class OgmaraClient {
       // authenticated member) — this is the exact call whose cached
       // response, replayed across a multi-account switch with no re-fetch,
       // handed a brand-new account another account's private channel list.
-      const resp = await nodeFetch(url, { headers, signal: controller.signal, cache: 'no-store' });
+      const resp = await this.fetchNode(url, { headers, signal: controller.signal, cache: 'no-store' });
 
       // Handle PoW challenge: auto-solve and retry once
       if (resp.status === 429) {
@@ -2341,7 +2363,7 @@ export class OgmaraClient {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
     try {
-      const resp = await nodeFetch(url, { signal: controller.signal, cache: 'no-store' });
+      const resp = await this.fetchNode(url, { signal: controller.signal, cache: 'no-store' });
       if (!resp.ok) {
         const text = await boundedText(resp).catch(() => '');
         throw new Error(`API error (${resp.status}): ${text.slice(0, 200)}`);
@@ -2368,7 +2390,7 @@ export class OgmaraClient {
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      const resp = await nodeFetch(url, {
+      const resp = await this.fetchNode(url, {
         method: 'POST',
         headers: {
           ...headers,
@@ -2406,7 +2428,7 @@ export class OgmaraClient {
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      const resp = await nodeFetch(url, {
+      const resp = await this.fetchNode(url, {
         method: 'PUT',
         headers: { ...headers, 'content-type': 'application/octet-stream' },
         body: envelopeBytes.buffer.slice(envelopeBytes.byteOffset, envelopeBytes.byteOffset + envelopeBytes.byteLength) as ArrayBuffer,
@@ -2440,7 +2462,7 @@ export class OgmaraClient {
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      const resp = await nodeFetch(url, {
+      const resp = await this.fetchNode(url, {
         method: 'DELETE',
         headers: { ...headers, 'content-type': 'application/octet-stream' },
         body: envelopeBytes.buffer.slice(envelopeBytes.byteOffset, envelopeBytes.byteOffset + envelopeBytes.byteLength) as ArrayBuffer,
@@ -2481,7 +2503,7 @@ export class OgmaraClient {
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
     try {
-      const resp = await nodeFetch(url, {
+      const resp = await this.fetchNode(url, {
         method: 'POST',
         headers: { ...headers, 'content-type': 'application/json' },
         body: JSON.stringify(body),
@@ -2623,7 +2645,7 @@ export class OgmaraClient {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
     try {
-      const resp = await nodeFetch(url, {
+      const resp = await this.fetchNode(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify(solution),

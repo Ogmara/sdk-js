@@ -1,4 +1,5 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { OgmaraClient } from './client';
 import { boundedText, boundedJson, MAX_RESPONSE_BYTES } from './client';
 
 describe('boundedText / boundedJson (finding 4 — response-size ceiling)', () => {
@@ -58,5 +59,27 @@ describe('boundedText / boundedJson (finding 4 — response-size ceiling)', () =
   it('boundedJson returns undefined for an empty body', async () => {
     const resp = new Response('');
     expect(await boundedJson(resp)).toBeUndefined();
+  });
+});
+
+describe('getKnownNodes', () => {
+  it('lists a node once: node list and presence belong together by PeerId', async () => {
+    const now = Math.floor(Date.now() / 1000);
+    const record = (peer_id: string, verified_on_chain: boolean) => ({
+      peer_id, verified_on_chain, public_url: `https://${peer_id}.example.org`, timestamp: now, anchored: false, last_anchor_at: null,
+    });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => new Response(JSON.stringify(url.includes('/network/nodes')
+      ? { total: 3, nodes: [
+        { node_id: 'A', peer_id: 'peer-a', anchor_status: { level: 'active', total_anchors: 3 } },
+        { node_id: 'B', peer_id: 'peer-b', anchor_status: { level: 'none', total_anchors: 0 } },
+        { node_id: 'C', api_endpoint: 'https://c.example.org' },
+      ] }
+      : { records: [record('peer-a', false), record('peer-b', false), record('peer-d', true)] }))));
+    const nodes = await new OgmaraClient({ nodeUrl: 'https://node.example.org' }).getKnownNodes({ 'peer-a': 5 });
+    vi.unstubAllGlobals();
+    const seen = Object.fromEntries(nodes.map((n) => [n.peer_id, n.attestation]));
+    expect(nodes).toHaveLength(4);
+    expect(seen).toEqual({ 'peer-a': 'both', 'peer-b': 'gossip', C: 'gossip', 'peer-d': 'both' });
+    expect(nodes.find((n) => n.peer_id === 'peer-a')).toMatchObject({ url: 'https://peer-a.example.org', reachable_probe_at: 5 });
   });
 });

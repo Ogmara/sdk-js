@@ -26,7 +26,7 @@ import { stateRecordKey } from './stateProof';
 import { solveChallengeAsync } from './pow';
 import { addressToPubkey } from './encryption';
 import { normalizeHashtag, validateNodeUrl } from './utils';
-import { nodeFetch } from './nodeFetch';
+import { HEALTH_PATH, httpsUpgrade, nodeFetch } from './nodeFetch';
 import { NodeBindingSource, NodeMismatchError, checkNodeIdentity } from './nodeIdentity';
 import { normalizeMsgId } from './permalink';
 import { derivePrivateChannelId } from './channelId';
@@ -89,6 +89,7 @@ import type {
   Channel,
   NewsCommentData,
   ChannelsResponse,
+  ListChannelsOptions,
   MessagesResponse,
   ChannelMessagesOptions,
   NewsResponse,
@@ -328,7 +329,12 @@ export class OgmaraClient {
       nodeUrl: this.nodeUrl,
       expectedNetwork: config.expectedNetwork,
       expectedNodeId: config.expectedNodeId,
-      health: () => this.getAbsolute<Health>(`${this.nodeUrl}/api/v1/health`),
+      // Every signed request waits for this answer, so its address is settled before
+      // the first write: a redirected POST would arrive as a GET.
+      health: () => {
+        const asked = this.nodeUrl;
+        return this.getAbsolute<Health>(`${asked}${HEALTH_PATH}`, (resp) => { this.nodeUrl = httpsUpgrade(asked, resp) ?? asked; });
+      },
     });
   }
 
@@ -422,9 +428,13 @@ export class OgmaraClient {
   }
 
   /** GET /api/v1/channels */
-  async listChannels(page = 1, limit = 20, sort?: 'recent' | 'popular'): Promise<ChannelsResponse> {
+  async listChannels(
+    page = 1, limit = 20, sort?: 'recent' | 'popular', options: ListChannelsOptions = {},
+  ): Promise<ChannelsResponse> {
     let path = `/api/v1/channels?page=${page}&limit=${limit}`;
     if (sort) path += `&sort=${sort}`;
+    if (options.after !== undefined) path += `&after=${options.after}`;
+    if (options.q) path += `&q=${encodeURIComponent(options.q)}`;
     return this.get(path);
   }
 
@@ -1024,7 +1034,10 @@ export class OgmaraClient {
       createData = { ...data, channelId, idDerivationTs };
     }
     const envelope = await buildChannelCreate(this.signer, createData);
-    return this.postEnvelope('/api/v1/channels', envelope);
+    const resp = await this.postEnvelope<ChannelCreateResponse>('/api/v1/channels', envelope);
+    // Any other 200 (a list, a web page) is no confirmation, and the ID is the signed one.
+    if (resp?.ok !== true) throw new Error('The node did not confirm the channel');
+    return { ...resp, channel_id: createData.channelId! };
   }
 
   /** POST /api/v1/messages — update channel info (owner/moderator with can_edit_info). */
@@ -2322,7 +2335,6 @@ export class OgmaraClient {
 
   private async get<T>(path: string, powTries = 0): Promise<T> {
     const origin = this.requestOrigin();
-    const url = `${this.nodeUrl}${path}`;
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
 
@@ -2344,6 +2356,8 @@ export class OgmaraClient {
           headers = {};
         }
       }
+      // Read only now: loading the binding may have moved the address to https.
+      const url = `${this.nodeUrl}${path}`;
       // `cache: 'no-store'` — see the identical comment in `getAuthenticated`
       // above. This is the MORE dangerous of the two paths: `get()` is used
       // by "optional-auth" endpoints like `listChannels()` that behave
@@ -2378,7 +2392,7 @@ export class OgmaraClient {
    * No auth headers, no PoW retry — probes are public read-only and
    * shouldn't burn the caller's PoW budget on a target node.
    */
-  private async getAbsolute<T>(url: string): Promise<T> {
+  private async getAbsolute<T>(url: string, onAnswer?: (resp: Response) => void): Promise<T> {
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), this.timeout);
     try {
@@ -2387,6 +2401,7 @@ export class OgmaraClient {
         const text = await boundedText(resp).catch(() => '');
         throw new Error(`API error (${resp.status}): ${text.slice(0, 200)}`);
       }
+      onAnswer?.(resp);
       return boundedJson(resp);
     } finally {
       clearTimeout(timeoutId);

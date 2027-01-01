@@ -5,6 +5,29 @@ All notable changes to the Ogmara JS/TS SDK will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.81.0] - 2027-01-01
+
+### Fixed
+
+- **Writes to a node saved with `http://` no longer get lost.** Many nodes redirect http to https, and that turns a POST
+  into a GET. The node never saw the write, and `createChannel()` took the list of channels for a success and returned no
+  channel ID. The client now uses the https address of the same host as soon as the node's `/health` redirects there.
+- Live updates (`subscribe`) work with such an address too. They were refused for good. A node that can only be reached
+  over http is still refused.
+- Login headers go out over https from the first request on, if the node redirects there.
+- `createChannel()` fails when the node does not confirm the channel. The returned `channel_id` is the one that was
+  signed, not what the node says.
+
+### Added
+
+- `SlugField`: the slug field of a "create channel" form without any UI framework. It suggests a slug from the display
+  name, checks it with the lookup you pass in, and finds a free one. Parts of it on their own: `suggestSlug`,
+  `slugProblem`, `cleanSlugInput`, `slugVariant`, `fallbackSlug`, and `newPrivateSlug` for private channels.
+- `listChannels(page, limit, sort, { q, after })` and `next_after` in the answer (l2-node 0.169.0): search by slug or
+  name, and pages that do not skip channels.
+- `NodeRedirectError`: thrown when any other redirect answers a write. Such a write may not have been handled.
+  This includes 307/308 redirects to another host, which worked before: use the node's real address instead.
+
 ## [0.80.0] - 2026-12-29
 
 ### Added

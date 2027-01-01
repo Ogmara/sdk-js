@@ -7,6 +7,7 @@
  */
 
 import type { WalletSigner } from './auth';
+import { HEALTH_PATH, httpsUpgrade } from './nodeFetch';
 import { NetworkMismatchError, NodeBindingSource, NodeMismatchError } from './nodeIdentity';
 import type { WsEvent } from './types';
 
@@ -17,6 +18,17 @@ import type { WsEvent } from './types';
  * (audit 2026-06-07, W3). 1 MiB is well above any legitimate event payload.
  */
 const MAX_WS_FRAME_CHARS = 1024 * 1024;
+
+/** How long the node may take to say where it is. */
+const HEALTH_LIMIT_MS = 10_000;
+
+/** The node did not answer; unlike a refused address this is worth another try. */
+class NodeUnreachableError extends Error {
+  constructor(nodeUrl: string) {
+    super(`the node ${nodeUrl} did not answer`);
+    this.name = 'NodeUnreachableError';
+  }
+}
 
 /** Hostnames for which cleartext ws:// is permitted (local dev only). */
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);
@@ -123,17 +135,20 @@ export class WsSubscription {
   private identityTimer: ReturnType<typeof setInterval> | null = null;
   /** The node the WS auth signature is meant for (host-binding). */
   private readonly nodeBinding: NodeBindingSource;
+  /** The node's address; `http://` becomes `https://` once the node redirected there. */
+  private nodeUrl: string;
 
   constructor(options: WsOptions) {
     this.options = options;
     // The node URL may be ws(s)://, /health is http(s)://.
     const nodeUrl = options.nodeUrl.replace(/^ws/, 'http').replace(/\/$/, '');
+    this.nodeUrl = nodeUrl;
     this.nodeBinding = new NodeBindingSource({
       nodeUrl,
       expectedNetwork: options.expectedNetwork,
       expectedNodeId: options.expectedNodeId,
       health: async () => {
-        const resp = await fetch(`${nodeUrl}/api/v1/health`);
+        const resp = await fetch(`${this.nodeUrl}/api/v1/health`);
         if (!resp.ok) throw new Error(`health fetch failed: ${resp.status}`);
         return resp.json() as Promise<{ node_id?: string; network?: string }>;
       },
@@ -197,6 +212,34 @@ export class WsSubscription {
     this.identityTimer = null;
   }
 
+  /**
+   * The socket's address. A node that redirects http to https is asked once where it
+   * is, since a socket cannot follow a redirect; over cleartext it is refused as before.
+   * @throws if it may not be connected to, or could not be asked (`NodeUnreachableError`).
+   */
+  private async socketUrl(wsPath: string): Promise<string> {
+    try {
+      return resolveWsUrl(this.nodeUrl, wsPath);
+    } catch (refused) {
+      if (!this.nodeUrl.startsWith('http://')) throw refused;
+      const stop = new AbortController();
+      const timer = setTimeout(() => stop.abort(), HEALTH_LIMIT_MS);
+      let resp: Response;
+      try {
+        resp = await fetch(`${this.nodeUrl}${HEALTH_PATH}`, { signal: stop.signal });
+      } catch {
+        throw new NodeUnreachableError(this.nodeUrl);
+      } finally {
+        clearTimeout(timer);
+      }
+      resp.body?.cancel().catch(() => {});
+      const https = httpsUpgrade(this.nodeUrl, resp);
+      if (!https) throw resp.ok ? refused : new NodeUnreachableError(this.nodeUrl);
+      this.nodeUrl = https;
+      return resolveWsUrl(https, wsPath);
+    }
+  }
+
   private async connect(): Promise<void> {
     if (this.closed) return;
 
@@ -209,10 +252,18 @@ export class WsSubscription {
     const wsPath = isPublic ? '/api/v1/ws/public' : '/api/v1/ws';
 
     let wsUrl: string;
+    this.connecting = true;
     try {
       // Enforce TLS for non-loopback hosts before sending auth (audit 2026-06-07, W2).
-      wsUrl = resolveWsUrl(this.options.nodeUrl, wsPath);
+      wsUrl = await this.socketUrl(wsPath);
     } catch (err) {
+      this.connecting = false;
+      if (this.closed) return;
+      if (err instanceof NodeUnreachableError) {
+        this.options.onStateChange?.(false);
+        this.scheduleReconnect();
+        return;
+      }
       // Cleartext to a remote host (or bad URL): never connect. Surface as a
       // disconnected state and a permanent close — reconnecting would just
       // refuse again — so this misconfiguration is loud but not a crash.
@@ -221,8 +272,9 @@ export class WsSubscription {
       this.options.onError?.(err instanceof Error ? err : new Error(String(err)));
       return;
     }
+    // Closed while the node was asked.
+    if (this.closed) return;
 
-    this.connecting = true;
     try {
       const ws = new WebSocket(wsUrl);
       this.ws = ws;

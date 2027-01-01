@@ -511,6 +511,16 @@ export interface ChannelsResponse {
   channels: Channel[];
   total: number;
   page: number;
+  /** Pass as `after` for the next page; `null` at the end, missing before l2-node 0.169.0. */
+  next_after?: number | null;
+}
+
+/** Options of `listChannels` (l2-node 0.169.0+; older nodes ignore them). */
+export interface ListChannelsOptions {
+  /** Channels after this ID: the `next_after` of the previous answer. Better than `page`. */
+  after?: number;
+  /** Case-insensitive part of the slug or the display name, at most 128 bytes. */
+  q?: string;
 }
 
 /** Messages response with pagination cursor. */
@@ -1191,6 +1201,7 @@ export interface ChannelUnmuteData {
 
 /** Channel creation response. */
 export interface ChannelCreateResponse {
+  ok: true;
   channel_id: number;
 }
 

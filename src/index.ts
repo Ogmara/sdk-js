@@ -269,6 +269,11 @@ export type { ParsedCommand, CommandMessage } from './commands';
 export { validateBotDescriptor, validateButtons } from './envelope';
 export type { PowChallenge, PowSolution, PowResult, PowSolveOptions } from './pow';
 export { WsSubscription, subscribe } from './ws';
+export { NodeRedirectError } from './nodeFetch';
+export {
+  SlugField, cleanSlugInput, fallbackSlug, newPrivateSlug, slugProblem, slugVariant, suggestSlug,
+} from './channelSlug';
+export type { SlugFieldOptions, SlugLookup, SlugProblem, SlugState, SlugView } from './channelSlug';
 export { NetworkMismatchError, NodeMismatchError, checkNodeIdentity, nodeIdOf } from './nodeIdentity';
 export type { NodeIdentityCheck, NodeIdentityStatus } from './nodeIdentity';
 export type { WsOptions } from './ws';

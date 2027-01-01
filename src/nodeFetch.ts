@@ -45,6 +45,46 @@ export async function isNodeBusy(resp: Response): Promise<boolean> {
   return (await startOfBody(resp)).startsWith(BUSY_TEXT);
 }
 
+/**
+ * A write was answered from another address than the one it was sent to. A 301/302
+ * redirect turns a POST into a GET, so the node never saw the write although the
+ * answer may say 200.
+ */
+export class NodeRedirectError extends Error {
+  constructor(public readonly requested: string, public readonly answeredBy: string) {
+    super(`the node redirects to ${answeredBy}; the request may not have been handled, use that address`);
+    this.name = 'NodeRedirectError';
+  }
+}
+
+/** The address an answer came from when it is not the requested one (`null`: the same, or unknown). */
+function redirectedTo(requested: string, resp: Response): URL | null {
+  if (!resp.url) return null;
+  try {
+    const from = new URL(requested);
+    const to = new URL(resp.url);
+    return from.origin === to.origin && from.pathname === to.pathname ? null : to;
+  } catch {
+    return null;
+  }
+}
+
+export const HEALTH_PATH = '/api/v1/health';
+
+/**
+ * The https address of a node (`nodeUrl`, http) whose health answer `resp` came from
+ * there; `null` for anything else. Only the same host and path count: a redirect never
+ * moves a client to another node, nor back to http. A path in the address stays.
+ */
+export function httpsUpgrade(nodeUrl: string, resp: Response): string | null {
+  const requested = `${nodeUrl}${HEALTH_PATH}`;
+  const to = redirectedTo(requested, resp);
+  if (!to || to.protocol !== 'https:') return null;
+  const from = new URL(requested);
+  if (from.protocol !== 'http:' || from.hostname !== to.hostname || from.pathname !== to.pathname) return null;
+  return to.origin + from.pathname.slice(0, -HEALTH_PATH.length);
+}
+
 /** Whether the wait ended by itself, not by the caller's abort. */
 function waited(ms: number, signal?: AbortSignal | null): Promise<boolean> {
   return new Promise((resolve) => {
@@ -68,9 +108,11 @@ function waited(ms: number, signal?: AbortSignal | null): Promise<boolean> {
  * when the caller's time runs out or a repeat fails, the 429 is returned (the
  * key-vault survey must tell a busy node from a dead one). A failed repeat of a
  * WRITE still throws: the node may have handled it.
+ *
+ * @throws NodeRedirectError when a write was redirected.
  */
 export async function nodeFetch(url: string, init?: RequestInit, onTry?: (ms: number) => void): Promise<Response> {
-  const read = (init?.method ?? 'GET').toUpperCase() === 'GET';
+  const read = ['GET', 'HEAD'].includes((init?.method ?? 'GET').toUpperCase());
   let busy: Response | null = null;
   for (let i = 0; ; i++) {
     const start = Date.now();
@@ -82,6 +124,11 @@ export async function nodeFetch(url: string, init?: RequestInit, onTry?: (ms: nu
       throw e;
     }
     onTry?.(Date.now() - start);
+    const other = read ? null : redirectedTo(url, resp);
+    if (other) {
+      resp.body?.cancel().catch(() => {});
+      throw new NodeRedirectError(url, other.origin);
+    }
     // A body that breaks off leaves the 429 itself to the caller.
     if (i >= BUSY_WAITS_MS.length || !(await isNodeBusy(resp).catch(() => false))) return resp;
     busy?.body?.cancel().catch(() => {});
